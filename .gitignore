@@ -1,5 +1,6 @@
 node_modules/
 dist/
 .botbus/
+peers.json
 *.log
 .DS_Store
