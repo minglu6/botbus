@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "allowFrom": ["orca", "human"],
+  "autoAckDone": false,
+  "rules": [
+    { "kind": "ping", "ops": ["send"], "reply": "pong {now_utc} last_ack={last_ack}" },
+    { "kind": "ack-request", "ops": ["send"], "reply": "received {frame_id}" }
+  ]
+}

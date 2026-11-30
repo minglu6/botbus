@@ -17,6 +17,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   appendFileSync,
   closeSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
@@ -29,7 +30,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
-import { homedir, tmpdir } from "node:os";
+import { homedir, hostname, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
@@ -68,6 +69,18 @@ const SAFE_ID_RE = /^[a-zA-Z0-9._-]+$/;
 const CURSOR_RE = /^(0|[1-9][0-9]*)$/;
 const APPROVAL_RESULT_PREFIX = "approval_";
 const SERVER_META = new Set(["seq", "approvedBy", "pendingApproval", "approvalDecision", "hop", "token"]);
+/** Application message kinds in `meta.kind` (e.g. "ping"). Kinds the bus itself writes are reserved. */
+const MESSAGE_KIND_RE = /^[a-z0-9._-]{1,64}$/;
+const RESERVED_KINDS = new Set(["approval", "circuit_breaker"]);
+
+/** Throws unless `kind` is a valid, non-reserved application kind (`[a-z0-9._-]{1,64}`). */
+export function checkMessageKind(kind: unknown): string {
+  if (typeof kind !== "string" || !MESSAGE_KIND_RE.test(kind)) {
+    throw new Error("A message kind must be 1-64 characters of [a-z0-9._-]");
+  }
+  if (RESERVED_KINDS.has(kind)) throw new Error(`Message kind "${kind}" is reserved for the bus`);
+  return kind;
+}
 
 function cursorNumber(cursor: string | null): number {
   if (cursor === null) return 0;
@@ -1315,6 +1328,8 @@ export interface PeerSendOptions {
   risk?: string;
   idempotencyKey?: string;
   coalesce?: string;
+  /** Application message kind written to `meta.kind` (`[a-z0-9._-]{1,64}`), e.g. "ping". */
+  kind?: string;
   id?: string;
   timeoutMs?: number;
   /** Read-only: used to keep the connection's replay short. The send never moves it. */
@@ -1333,6 +1348,8 @@ export async function peerSend(config: PeerConfig, opts: PeerSendOptions): Promi
   if (opts.risk) meta.risk = opts.risk;
   if (opts.idempotencyKey) meta.idempotencyKey = opts.idempotencyKey;
   if (opts.coalesce) meta.coalesce = opts.coalesce;
+  if (opts.kind !== undefined) meta.kind = opts.kind;
+  if (meta.kind !== undefined) checkMessageKind(meta.kind);
   const id = opts.id ?? (opts.idempotencyKey ? idempotentFrameId(config.peer, thread, opts.idempotencyKey) : undefined);
   const frame = createFrame({
     id, from: config.peer, to: opts.to, op, thread, parent: opts.parent ?? null,
@@ -1383,13 +1400,15 @@ export interface ReplyHint {
 /** Builds the bot-facing message for one frame. The token itself is never included. */
 export function formatOrcaDelivery(frame: Frame, hint: ReplyHint): OrcaDelivery {
   const firstLine = frame.body.split("\n").find((line) => line.trim())?.trim() ?? "(empty)";
-  const subject = `botbus ${frame.op} from ${frame.from} [${frame.thread}]: ${
+  const kind = typeof frame.meta.kind === "string" && MESSAGE_KIND_RE.test(frame.meta.kind) ? frame.meta.kind : undefined;
+  const subject = `botbus ${frame.op}${kind ? ` (${kind})` : ""} from ${frame.from} [${frame.thread}]: ${
     firstLine.length > 60 ? `${firstLine.slice(0, 57)}...` : firstLine}`;
-  const meta = Object.fromEntries(Object.entries(frame.meta).filter(([key]) => key !== "seq"));
+  const meta = Object.fromEntries(Object.entries(frame.meta).filter(([key]) => key !== "seq" && !(kind && key === "kind")));
   const lines = [
     `A botbus frame arrived for peer "${hint.peer}". Reply through botbus (below), not by Orca mail.`,
     "",
     `op: ${frame.op}`,
+    ...(kind ? [`kind: ${kind}`] : []),
     `from: ${frame.from}`,
     `thread: ${frame.thread}`,
     `frame id: ${frame.id}`,
@@ -1531,6 +1550,242 @@ export async function runOrcaBridge(opts: OrcaBridgeOptions): Promise<{ handled:
   });
 }
 
+// ---- Deterministic auto-replies for fixed message kinds ----------------------
+//
+// The operator writes, on the peer's own machine, which senders may trigger which fixed reply for
+// which `meta.kind`. `runAuto` matches only structured fields (`op`, `from`, `meta.kind`) and replies
+// with the operator's template, filled only with values this process produces itself. It never
+// reads, interprets, or copies a frame's body, refs, or any other field the sender controls into a
+// reply. Everything that does not match is printed unchanged and left unacknowledged.
+
+export const AUTO_TEMPLATE_VARS = ["now_utc", "frame_seq", "frame_id", "last_ack", "host", "peer"] as const;
+export type AutoTemplateVar = (typeof AUTO_TEMPLATE_VARS)[number];
+
+export interface AutoRule {
+  /** The `meta.kind` this rule answers. */
+  kind: string;
+  /** Reply template; `{name}` placeholders come from `AUTO_TEMPLATE_VARS` only. */
+  reply: string;
+  /** Frame ops this rule answers (default both). A `send` gets a `done`; an `ask` gets a `send`. */
+  ops: ("send" | "ask")[];
+  /** Senders allowed to trigger this rule (default: the file's `allowFrom`). */
+  from: string[];
+}
+
+export interface AutoRules {
+  rules: AutoRule[];
+  /** Also checkpoint `done` frames (still printed). Default false: they wait for an ack like before. */
+  autoAckDone: boolean;
+}
+
+const AUTO_MAX_RULES_BYTES = 64 * 1024;
+const AUTO_MAX_TEMPLATE = 2000;
+const AUTO_FRAME_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
+
+function checkKeys(value: Record<string, unknown>, allowed: string[], where: string): void {
+  for (const key of Object.keys(value)) {
+    if (!allowed.includes(key)) throw new Error(`${where}: unknown field "${key}"`);
+  }
+}
+
+function peerList(value: unknown, where: string): string[] {
+  if (!Array.isArray(value) || value.length === 0) throw new Error(`${where} must be a non-empty array of peer IDs`);
+  for (const peer of value) {
+    if (typeof peer !== "string" || !SAFE_ID_RE.test(peer) || peer === "bus") {
+      throw new Error(`${where} has an invalid peer ID (use [a-zA-Z0-9._-]+; "*" and "bus" are not senders)`);
+    }
+  }
+  return [...new Set(value as string[])];
+}
+
+/** Throws unless every `{...}` in the template is a known variable and no other brace appears. */
+export function checkAutoTemplate(template: string): void {
+  const rest = template.replace(/\{([a-z_]+)\}/g, (match, name: string) => {
+    if (!(AUTO_TEMPLATE_VARS as readonly string[]).includes(name)) {
+      throw new Error(`Unknown template variable {${name}} (allowed: ${AUTO_TEMPLATE_VARS.map((v) => `{${v}}`).join(" ")})`);
+    }
+    return "";
+  });
+  if (/[{}]/.test(rest)) throw new Error("A reply template may contain braces only as {variable}");
+}
+
+export function renderAutoTemplate(template: string, vars: Record<AutoTemplateVar, string>): string {
+  checkAutoTemplate(template);
+  return template.replace(/\{([a-z_]+)\}/g, (_match, name: AutoTemplateVar) => vars[name]);
+}
+
+/** Strictly parses a rules document: unknown fields, duplicate kinds, and bad values are errors. */
+export function parseAutoRules(text: string, self?: string): AutoRules {
+  let raw: unknown;
+  try { raw = JSON.parse(text); } catch { throw new Error("Rules file is not valid JSON"); }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Rules file must hold a JSON object");
+  const doc = raw as Record<string, unknown>;
+  checkKeys(doc, ["version", "allowFrom", "autoAckDone", "rules"], "rules file");
+  if (doc.version !== 1) throw new Error('rules file: "version" must be 1');
+  const allowFrom = peerList(doc.allowFrom, '"allowFrom"');
+  if (doc.autoAckDone !== undefined && typeof doc.autoAckDone !== "boolean") {
+    throw new Error('rules file: "autoAckDone" must be true or false');
+  }
+  if (!Array.isArray(doc.rules)) throw new Error('rules file: "rules" must be an array');
+  const seen = new Set<string>();
+  const rules = doc.rules.map((item, index): AutoRule => {
+    const where = `rules[${index}]`;
+    if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error(`${where} must be an object`);
+    const rule = item as Record<string, unknown>;
+    checkKeys(rule, ["kind", "reply", "ops", "from"], where);
+    const kind = checkMessageKind(rule.kind);
+    if (seen.has(kind)) throw new Error(`${where}: duplicate kind "${kind}"`);
+    seen.add(kind);
+    if (typeof rule.reply !== "string" || !rule.reply.trim() || rule.reply.length > AUTO_MAX_TEMPLATE) {
+      throw new Error(`${where}: "reply" must be a non-empty string of at most ${AUTO_MAX_TEMPLATE} characters`);
+    }
+    try { checkAutoTemplate(rule.reply); } catch (error) { throw new Error(`${where}: ${(error as Error).message}`); }
+    let ops: ("send" | "ask")[] = ["send", "ask"];
+    if (rule.ops !== undefined) {
+      if (!Array.isArray(rule.ops) || rule.ops.length === 0 ||
+          rule.ops.some((op) => op !== "send" && op !== "ask")) {
+        throw new Error(`${where}: "ops" must be a non-empty array of "send" and/or "ask"`);
+      }
+      ops = [...new Set(rule.ops as ("send" | "ask")[])];
+    }
+    const from = rule.from === undefined ? allowFrom : peerList(rule.from, `${where}.from`);
+    if (self && from.includes(self)) throw new Error(`${where}: a peer cannot auto-reply to itself ("${self}")`);
+    return { kind, reply: rule.reply, ops, from };
+  });
+  return { rules, autoAckDone: doc.autoAckDone === true };
+}
+
+/** Loads rules from a regular local file owned by this user and not writable by group or others. */
+export function loadAutoRules(path: string, self?: string): AutoRules {
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(path) || path === "-") throw new Error("--rules must be a local file path");
+  const file = resolve(path);
+  const st = lstatSync(file);
+  if (!st.isFile()) throw new Error(`Rules file ${file} must be a regular file (not a symlink, pipe, or device)`);
+  if (process.platform !== "win32") {
+    if ((st.mode & 0o022) !== 0) throw new Error(`Rules file ${file} must not be writable by group or others (chmod 600 or 644)`);
+    if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+      throw new Error(`Rules file ${file} must be owned by the user running botbus`);
+    }
+  }
+  if (st.size > AUTO_MAX_RULES_BYTES) throw new Error(`Rules file ${file} is larger than ${AUTO_MAX_RULES_BYTES} bytes`);
+  try {
+    return parseAutoRules(readFileSync(file, "utf8"), self);
+  } catch (error) {
+    throw new Error(`${file}: ${(error as Error).message}`);
+  }
+}
+
+/** The rule answering this frame, judged only by `op`, `from`, recipient, and `meta.kind`. */
+export function matchAutoRule(rules: AutoRules, frame: Frame, peer: string): AutoRule | undefined {
+  if (frame.to !== peer || (frame.op !== "send" && frame.op !== "ask")) return undefined;
+  if (!AUTO_FRAME_ID_RE.test(frame.id) || !SAFE_ID_RE.test(frame.thread)) return undefined;
+  const kind = frame.meta.kind;
+  if (typeof kind !== "string" || !MESSAGE_KIND_RE.test(kind)) return undefined;
+  return rules.rules.find((rule) => rule.kind === kind && rule.ops.includes(frame.op as "send" | "ask") &&
+    rule.from.includes(frame.from));
+}
+
+export interface AutoOptions {
+  config: PeerConfig;
+  rules: AutoRules;
+  cursorFile?: string;
+  /** IDs of frames already answered, so a replay does not resubmit (the bus would dedupe anyway). */
+  repliedFile?: string;
+  log?: (message: string) => void;
+  connectWaitMs?: number;
+  timeoutMs?: number;
+  /** Test hooks for `{now_utc}` and `{host}`. */
+  now?: () => Date;
+  host?: string;
+}
+
+export interface AutoResult {
+  /** Frames left for the agent and operator, in order, unacknowledged (except `done` with autoAckDone). */
+  unhandled: Frame[];
+  replied: number;
+  /** The checkpoint after this run (`null` if nothing was ever acknowledged). */
+  cursor: string | null;
+}
+
+/**
+ * One pass over this peer's replay: answers frames that match a rule, then checkpoints the leading run
+ * of handled frames. The cursor never moves past a frame that was left for the agent, so `ack <seq>`
+ * after handling the printed frames is still the agent's job.
+ */
+export async function runAuto(opts: AutoOptions): Promise<AutoResult> {
+  const { config, rules } = opts;
+  const log = opts.log ?? (() => {});
+  const cursorFile = opts.cursorFile ?? defaultCursorFile(config);
+  const repliedFile = opts.repliedFile ?? join(config.home, "cursors", `${config.peer}-auto.replied`);
+  mkdirSync(dirname(repliedFile), { recursive: true, mode: 0o700 });
+  const replied = loadDedupe(repliedFile);
+  const host = opts.host ?? hostname();
+  const now = opts.now ?? (() => new Date());
+
+  const client = await connectWithRetry(config, readCursorFile(cursorFile), { waitMs: opts.connectWaitMs ?? 15_000, log });
+  const unhandled: Frame[] = [];
+  let count = 0;
+  try {
+    const replay: Frame[] = [];
+    client.onFrame((frame) => replay.push(frame));
+    // Everything buffered by now is the replay; later live frames wait for the next run.
+    const backlog = replay.splice(0);
+    let leading = true;
+    for (const frame of backlog) {
+      if (frame.op === "sync") {
+        if (frame.meta.error) log(`bus error: ${frame.body}`);
+        continue;
+      }
+      let handled = false;
+      if (frame.op === "done") {
+        unhandled.push(frame);
+        handled = rules.autoAckDone;
+      } else {
+        const rule = matchAutoRule(rules, frame, config.peer);
+        if (rule && replied.has(frame.id)) {
+          handled = true;
+          log(`seq ${frameCursor(frame)} (${rule.kind}) already answered`);
+        } else if (rule) {
+          const body = renderAutoTemplate(rule.reply, {
+            now_utc: now().toISOString().replace(/\.\d{3}Z$/, "Z"),
+            frame_seq: frameCursor(frame),
+            frame_id: frame.id,
+            last_ack: readCursorFile(cursorFile) ?? "none",
+            host,
+            peer: config.peer,
+          });
+          const key = `auto-${frame.id}`;
+          const reply = createFrame({
+            id: idempotentFrameId(config.peer, frame.thread, key),
+            from: config.peer, to: frame.from, op: frame.op === "send" ? "done" : "send",
+            thread: frame.thread, parent: frame.id, body,
+            meta: { idempotencyKey: key, auto: rule.kind },
+          });
+          const result = await client.submit(reply, opts.timeoutMs ?? 10_000);
+          if (result.status === "committed" || result.status === "held" || result.status === "escalated") {
+            replied.add(frame.id);
+            appendFileSync(repliedFile, `${frame.id}\n`, { mode: 0o600, flush: true });
+            handled = true;
+            count += 1;
+            log(`seq ${frameCursor(frame)} (${rule.kind}) from ${frame.from}: ${reply.op} ${result.status}`);
+          } else {
+            log(`seq ${frameCursor(frame)} (${rule.kind}): reply ${result.status}${
+              result.error ? ` (${result.error})` : ""}; left for the agent`);
+            unhandled.push(frame);
+          }
+        } else {
+          unhandled.push(frame);
+        }
+      }
+      if (!handled) leading = false;
+      else if (leading) advanceCursorFile(cursorFile, frameCursor(frame));
+    }
+  } finally {
+    client.close();
+  }
+  return { unhandled, replied: count, cursor: readCursorFile(cursorFile) };
+}
+
 // ---- Loopback forwarder (remote peer side of the tunnel) ---------------------
 
 export interface ForwarderOptions {
@@ -1540,6 +1795,13 @@ export interface ForwarderOptions {
   target: string;
   /** Dial through a SOCKS5 proxy (`tailscaled --socks5-server`) instead of `tailscale nc`. */
   socks5?: string;
+  /** Dial through an HTTP proxy that supports `CONNECT` (e.g. a platform tunnel proxy). */
+  httpProxy?: string;
+  /**
+   * Run this shell command per connection and pipe the connection through its stdin/stdout (like
+   * ssh's ProxyCommand). `{host}` and `{port}` are replaced with the target, shell-quoted.
+   */
+  connectCmd?: string;
   tailscaleBin?: string;
   /** `tailscale --socket=<path>` for a userspace tailscaled with its own socket. */
   tailscaleSocket?: string;
@@ -1559,7 +1821,9 @@ function socks5Connect(proxy: { host: string; port: number }, target: { host: st
     let buf = Buffer.alloc(0);
     let stage = 0;
     const fail = (error: Error) => { sock.destroy(); rej(error); };
+    const closed = () => fail(new Error("SOCKS5 proxy closed the connection"));
     sock.once("error", fail);
+    sock.once("close", closed);
     sock.on("connect", () => sock.write(Buffer.from([5, 1, 0])));
     const onData = (chunk: Buffer) => {
       buf = Buffer.concat([buf, chunk]);
@@ -1583,10 +1847,41 @@ function socks5Connect(proxy: { host: string; port: number }, target: { host: st
         if (buf.length < len) return;
         sock.off("data", onData);
         sock.off("error", fail);
+        sock.off("close", closed);
         const rest = buf.subarray(len);
         if (rest.length) sock.unshift(rest);
         res(sock);
       }
+    };
+    sock.on("data", onData);
+  });
+}
+
+function httpConnect(proxy: { host: string; port: number }, target: { host: string; port: number }): Promise<Socket> {
+  return new Promise((res, rej) => {
+    const authority = `${target.host.includes(":") ? `[${target.host}]` : target.host}:${target.port}`;
+    const sock = createConnection(proxy);
+    let buf = Buffer.alloc(0);
+    const fail = (error: Error) => { sock.destroy(); rej(error); };
+    const closed = () => fail(new Error("HTTP proxy closed the connection"));
+    sock.once("error", fail);
+    sock.once("close", closed);
+    sock.on("connect", () => sock.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`));
+    const onData = (chunk: Buffer) => {
+      buf = Buffer.concat([buf, chunk]);
+      const end = buf.indexOf("\r\n\r\n");
+      if (end < 0) {
+        if (buf.length > 16384) fail(new Error("HTTP proxy sent an oversized CONNECT response"));
+        return;
+      }
+      const status = buf.subarray(0, buf.indexOf("\r\n")).toString("latin1");
+      if (!/^HTTP\/1\.[01] 2\d\d\b/.test(status)) return fail(new Error(`HTTP proxy refused CONNECT: ${status.slice(0, 200)}`));
+      sock.off("data", onData);
+      sock.off("error", fail);
+      sock.off("close", closed);
+      const rest = buf.subarray(end + 4);
+      if (rest.length) sock.unshift(rest);
+      res(sock);
     };
     sock.on("data", onData);
   });
@@ -1601,14 +1896,18 @@ export async function startForwarder(opts: ForwarderOptions): Promise<{ port: nu
   const listen = hostPort(opts.listen, "listen");
   if (!["127.0.0.1", "::1"].includes(listen.host)) throw new Error("The forwarder listens on loopback only");
   const target = hostPort(opts.target, "target");
-  const proxy = opts.socks5 ? hostPort(opts.socks5, "SOCKS5") : undefined;
+  if ([opts.socks5, opts.httpProxy, opts.connectCmd].filter((v) => v !== undefined).length > 1) {
+    throw new Error("Choose one of SOCKS5, HTTP proxy, or connect command");
+  }
+  const proxy = opts.socks5 ? hostPort(opts.socks5, "SOCKS5") : opts.httpProxy ? hostPort(opts.httpProxy, "HTTP proxy") : undefined;
+  const dialProxy = opts.socks5 ? socks5Connect : httpConnect;
   const log = opts.log ?? (() => {});
   const live = new Set<() => void>();
   const server = createServer((local) => {
     local.on("error", () => local.destroy());
     if (proxy) {
       local.pause();
-      socks5Connect(proxy, target).then((remote) => {
+      dialProxy(proxy, target).then((remote) => {
         remote.on("error", () => remote.destroy());
         const stop = () => { local.destroy(); remote.destroy(); };
         live.add(stop);
@@ -1620,12 +1919,17 @@ export async function startForwarder(opts: ForwarderOptions): Promise<{ port: nu
       }, (error: Error) => { log(`forward failed: ${error.message}`); local.destroy(); });
       return;
     }
-    const args = [...(opts.tailscaleSocket ? [`--socket=${opts.tailscaleSocket}`] : []), "nc", target.host, String(target.port)];
-    const child = spawn(opts.tailscaleBin ?? "tailscale", args, { stdio: ["pipe", "pipe", "pipe"] });
+    const label = opts.connectCmd ? "connect-cmd" : "tailscale nc";
+    const child = opts.connectCmd
+      ? spawn(opts.connectCmd.replace(/\{host\}/g, shQuote(target.host)).replace(/\{port\}/g, String(target.port)),
+        { shell: true, stdio: ["pipe", "pipe", "pipe"] })
+      : spawn(opts.tailscaleBin ?? "tailscale",
+        [...(opts.tailscaleSocket ? [`--socket=${opts.tailscaleSocket}`] : []), "nc", target.host, String(target.port)],
+        { stdio: ["pipe", "pipe", "pipe"] });
     const stop = () => { local.destroy(); child.kill(); };
     live.add(stop);
     child.once("error", (error) => { log(`forward failed: ${error.message}`); local.destroy(); });
-    child.stderr.on("data", (chunk) => log(`tailscale nc: ${String(chunk).trim()}`));
+    child.stderr.on("data", (chunk) => log(`${label}: ${String(chunk).trim()}`));
     child.stdin.on("error", () => {});
     child.once("close", () => { live.delete(stop); local.end(); });
     local.once("close", () => { live.delete(stop); child.kill(); });
@@ -1696,8 +2000,8 @@ async function cliSend(args: string[]): Promise<number> {
     to: { type: "string" }, op: { type: "string" }, thread: { type: "string" }, parent: { type: "string" },
     body: { type: "string" }, "body-file": { type: "string" }, ref: { type: "string", multiple: true },
     meta: { type: "string" }, risk: { type: "string" }, "idempotency-key": { type: "string" },
-    coalesce: { type: "string" }, id: { type: "string" }, "timeout-ms": { type: "string" },
-    "cursor-file": { type: "string" },
+    coalesce: { type: "string" }, kind: { type: "string" }, id: { type: "string" },
+    "timeout-ms": { type: "string" }, "cursor-file": { type: "string" },
   });
   const config = resolvePeerConfig(values);
   if (!values.to) throw new Error("send needs --to <peer>");
@@ -1709,7 +2013,7 @@ async function cliSend(args: string[]): Promise<number> {
   const result = await peerSend(config, {
     to: values.to, op: (values.op ?? "send") as PeerSendOptions["op"], body: readBody(values),
     thread: values.thread, parent: values.parent, refs: values.ref, meta, risk: values.risk,
-    idempotencyKey: values["idempotency-key"], coalesce: values.coalesce, id: values.id,
+    idempotencyKey: values["idempotency-key"], coalesce: values.coalesce, kind: values.kind, id: values.id,
     timeoutMs: values["timeout-ms"] ? Number(values["timeout-ms"]) : undefined,
     cursorFile: values["cursor-file"] ?? defaultCursorFile(config),
   });
@@ -1773,6 +2077,31 @@ async function cliAck(args: string[]): Promise<number> {
   return 0;
 }
 
+async function cliAuto(args: string[]): Promise<number> {
+  const { values } = parseCli(args, {
+    ...PEER_OPTIONS,
+    rules: { type: "string" }, "cursor-file": { type: "string" }, "replied-file": { type: "string" },
+    check: { type: "boolean" },
+  });
+  if (!values.rules) throw new Error("auto needs --rules <rules.json>");
+  const peer = values.peer ?? process.env.BOTBUS_PEER;
+  const rules = loadAutoRules(values.rules, peer);
+  const log = stderrLog("botbus auto");
+  if (values.check) {
+    log(`${rules.rules.length} rule(s) OK: ${rules.rules.map((rule) => rule.kind).join(", ") || "(none)"}`);
+    return 0;
+  }
+  const config = resolvePeerConfig(values);
+  const result = await runAuto({
+    config, rules, log,
+    cursorFile: values["cursor-file"] && resolve(values["cursor-file"]),
+    repliedFile: values["replied-file"] && resolve(values["replied-file"]),
+  });
+  await writeStdout(result.unhandled.map(encodeFrameLine).join(""));
+  log(`${result.replied} auto-replied, ${result.unhandled.length} left for the agent; cursor ${result.cursor ?? "null"}`);
+  return 0;
+}
+
 async function cliOrcaBridge(args: string[]): Promise<number> {
   const { values } = parseCli(args, {
     ...PEER_OPTIONS,
@@ -1806,15 +2135,19 @@ async function cliOrcaBridge(args: string[]): Promise<number> {
 async function cliForward(args: string[]): Promise<number> {
   const { values } = parseCli(args, {
     listen: { type: "string" }, to: { type: "string" }, socks5: { type: "string" },
+    "http-proxy": { type: "string" }, "connect-cmd": { type: "string" },
     tailscale: { type: "string" }, "tailscale-socket": { type: "string" },
   });
   if (!values.listen || !values.to) throw new Error("forward needs --listen 127.0.0.1:PORT --to <tailnet-ip>:PORT");
   const log = stderrLog("botbus forward");
   const forwarder = await startForwarder({
     listen: values.listen, target: values.to, socks5: values.socks5, log,
+    httpProxy: values["http-proxy"], connectCmd: values["connect-cmd"],
     tailscaleBin: values.tailscale, tailscaleSocket: values["tailscale-socket"],
   });
-  log(`listening on 127.0.0.1:${forwarder.port} -> ${values.to} via ${values.socks5 ? `SOCKS5 ${values.socks5}` : "tailscale nc"}`);
+  const via = values.socks5 ? `SOCKS5 ${values.socks5}` : values["http-proxy"] ? `HTTP CONNECT ${values["http-proxy"]}`
+    : values["connect-cmd"] ? "connect-cmd" : "tailscale nc";
+  log(`listening on 127.0.0.1:${forwarder.port} -> ${values.to} via ${via}`);
   const signal = abortOnSignals();
   await new Promise<void>((res) => signal.addEventListener("abort", () => res(), { once: true }));
   await forwarder.close();
@@ -1998,11 +2331,13 @@ const USAGE = `Usage: node botbus.ts <command>
   selftest
   serve [dataDir] [peers.json] [--tcp 127.0.0.1:PORT]...
   send --to <peer> [--op send|ask|done] [--thread T] [--parent ID] (--body TEXT | --body-file PATH|-)
-       [--risk high] [--idempotency-key K] [--coalesce K] [--ref URI]... [--meta JSON] [--id ID]
+       [--kind K] [--risk high] [--idempotency-key K] [--coalesce K] [--ref URI]... [--meta JSON] [--id ID]
   pull [--once] [--no-advance] [--exec CMD] [--cursor-file PATH]
+  auto --rules rules.json [--check] [--cursor-file PATH] [--replied-file PATH]
   ack <seq> [--cursor-file PATH]
   orca-bridge --bot <name> [--chat new|<id>] [--orca-from HANDLE] [--orca-bin PATH] [--no-done] [--once]
-  forward --listen 127.0.0.1:PORT --to <tailnet-ip>:PORT [--socks5 HOST:PORT] [--tailscale-socket PATH]
+  forward --listen 127.0.0.1:PORT --to <tailnet-ip>:PORT [--socks5 HOST:PORT | --http-proxy HOST:PORT |
+          --connect-cmd CMD | --tailscale PATH [--tailscale-socket PATH]]
 Peer commands read BOTBUS_PEER (or --peer), BOTBUS_ENDPOINT (or --endpoint; default: the Unix socket
 in BOTBUS_HOME), and BOTBUS_TOKEN or BOTBUS_TOKEN_FILE (or --token-file). Tokens are never arguments.`;
 
@@ -2036,6 +2371,7 @@ async function main(): Promise<void> {
     case "send": process.exitCode = await cliSend(rest); return;
     case "pull": process.exitCode = await cliPull(rest); return;
     case "ack": process.exitCode = await cliAck(rest); return;
+    case "auto": process.exitCode = await cliAuto(rest); return;
     case "orca-bridge": process.exitCode = await cliOrcaBridge(rest); return;
     case "forward": process.exitCode = await cliForward(rest); return;
     case "help": case "--help": case "-h": console.log(USAGE); return;
