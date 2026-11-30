@@ -1,0 +1,123 @@
+# Tailscale 侧配置（主人操作）
+
+目标：云端 Muse（`tag:muse`）只能通过 tailnet，**主动**连到 gcp-us（`100.97.30.118`）上的**一个端口**。botbus 本身仍然只监听 loopback，由 `tailscale serve --tcp` 把这个端口转发给 tailnet。tailnet 里没有任何机器需要、也不允许连到 Muse。
+
+下文以端口 `7777` 为例。如果换成别的端口，所有出现 7777 的地方都要一起改，也要同步告诉 Muse。
+
+## 1. 策略文件：标签和 ACL
+
+在 Tailscale 管理后台打开 **Access controls**，编辑策略文件。下面只列出需要加的部分，请合并进你现有的策略：
+
+```jsonc
+{
+  "tagOwners": {
+    "tag:muse": ["autogroup:admin"],
+  },
+  "hosts": {
+    "gcp-us": "100.97.30.118",
+  },
+  "grants": [
+    // Muse 只能访问 gcp-us 的 botbus 端口。
+    {"src": ["tag:muse"], "dst": ["gcp-us"], "ip": ["tcp:7777"]},
+
+    // 你自己的设备之间照常互通。dst 用 autogroup:member，不用 "*"，这样 tag:muse 设备不会被包进来。
+    {"src": ["autogroup:member"], "dst": ["autogroup:member"], "ip": ["*"]},
+    {"src": ["autogroup:member"], "dst": ["autogroup:internet"], "ip": ["*"]},
+  ],
+  "tests": [
+    {"src": "tag:muse", "accept": ["gcp-us:7777"], "deny": ["gcp-us:22", "gcp-us:443", "gcp-us:7778"]},
+    {"src": "lightmanlu@", "deny": ["tag:muse:22"]},
+  ],
+}
+```
+
+要点：
+
+- **删掉或改写默认的全通规则**，也就是 `{"action": "accept", "src": ["*"], "dst": ["*:*"]}`，以及 `src`/`dst` 为 `"*"` 的 grant。`"*"` 会包括带标签的设备：不删的话，Muse 能访问整个 tailnet，tailnet 里的设备也能访问 Muse。
+- 不要写任何 `dst` 含 `tag:muse` 的规则。Muse 主动发起的连接，回包由 Tailscale 按状态放行，不需要反向规则。
+- 不要把 `autogroup:internet` 开给 `tag:muse`，否则 Muse 能把 gcp-us 当出口节点用。
+- `tests` 里的 `lightmanlu@` 换成你在 tailnet 里的真实登录名。保存前，后台会先跑这些测试，任何一条不通过都会拒绝保存。
+
+## 2. 给 Muse 生成 auth key
+
+在管理后台 **Settings → Keys → Generate auth key**：
+
+| 选项 | 建议 | 原因 |
+|---|---|---|
+| Reusable | ✅ | ephemeral 节点离线一段时间后会被自动删除，Muse 下次运行时要用同一个 key 重新加入 |
+| Ephemeral | ✅ | Muse 下线后自动清理，不会留下僵尸设备 |
+| Pre-approved | ✅（开启了设备审批时） | 不用每次手动批准 |
+| Tags | `tag:muse` | 设备归属于标签，不归属于你的用户，ACL 只按 `tag:muse` 放行 |
+| Expiration | 30–90 天 | 到期前生成一把新的交给 Muse，然后撤销旧的 |
+
+用安全渠道把 key 交给 Muse。Muse 会把它存成 `~/.tailscale/authkey`（权限 0600），不会写在命令行上。**不要**把 key 存进这个仓库或任何日志。
+
+## 3. 本机（gcp-us）
+
+### 3a. 准备 token
+
+如果还没有 `peers.json`，按 README 的 *Run locally* 生成，它里面要包含 `human`、`orca`、`muse` 三项。然后单独导出 Muse 和 Orca 的 token 文件：
+
+```sh
+export BOTBUS_HOME="$HOME/.botbus"
+umask 077
+node -e 'const t=require(process.argv[1]); process.stdout.write(t.muse+"\n")' "$BOTBUS_HOME/peers.json" > "$BOTBUS_HOME/muse.token"
+node -e 'const t=require(process.argv[1]); process.stdout.write(t.orca+"\n")' "$BOTBUS_HOME/peers.json" > "$BOTBUS_HOME/orca.token"
+chmod 600 "$BOTBUS_HOME"/*.token
+```
+
+用安全渠道把 `muse.token` 的内容交给 Muse，然后在本机删掉这个文件（`rm "$BOTBUS_HOME/muse.token"`），只留在 `peers.json` 里。
+
+### 3b. 启动总线（loopback TCP + Unix socket）
+
+在 Orca 里开一个保持打开的终端运行总线。不要做成 systemd 服务。下面的 `orca terminal create` 要在 botbus 工作区的 Orca 终端里执行；在别处执行时，加上 `--worktree path:$HOME/workspace/botbus`。
+
+```sh
+orca terminal create --keep-open --title botbus-serve \
+  --command 'node ~/workspace/botbus/botbus.ts serve ~/.botbus --tcp 127.0.0.1:7777'
+```
+
+### 3c. 把端口暴露给 tailnet
+
+```sh
+tailscale serve --bg --tcp 7777 tcp://127.0.0.1:7777
+tailscale serve status      # 应看到 tcp://gcp-us...:7777 -> tcp://127.0.0.1:7777
+```
+
+`--bg` 会把配置写进 tailscaled，tailscaled 重启后仍然有效。`tailscale serve` 只对 tailnet 生效，不会暴露到公网（公网暴露是 `funnel`，**不要用**）。
+
+### 3d. 启动 Orca 桥接
+
+桥接**必须在 Orca 终端里运行**。原因是 `orca orchestration send` 需要一个发送方终端：它从 `ORCA_TERMINAL_HANDLE` 读取，或者从 `--from <终端 handle>` 读取。普通进程里两者都没有，会报 `no_active_sender_terminal`。在 Orca 终端里运行时，这个环境变量会被自动继承：
+
+```sh
+orca terminal create --keep-open --title botbus-orca-bridge --command \
+  'BOTBUS_TOKEN_FILE=~/.botbus/orca.token node ~/workspace/botbus/botbus.ts orca-bridge --bot Blitzcrank'
+```
+
+可选参数：
+
+- `--chat <id>`：投递到 Blitzcrank 已有的某个对话。默认 `new`，每个任务开一个新对话。
+- `--orca-bin <path>`：指定 orca CLI 的路径。`orca` 不在 PATH 里时用，例如 `~/.config/orca/linux-orca-cli-shim/orca`。
+- `--no-done`：不转发 `done` 帧。默认会把 `done` 作为 `status` 投进 Blitzcrank 的 Home Chat。
+
+## 4. 验证
+
+在 gcp-us 上：
+
+```sh
+tailscale status | grep muse         # Muse 上线后能看到它，带 tag:muse
+tailscale serve status
+```
+
+请 Muse 按照 docs/muse.md 第 2c 节，运行 `tailscale nc 100.97.30.118 7777 </dev/null` 测试连通，再运行一次 `pull --once`。
+
+## 5. 撤销
+
+按这个顺序操作，任何一步都能单独让 Muse 断开：
+
+1. **停止暴露端口**：`tailscale serve --tcp=7777 off`。`tailscale serve reset` 也行，但它会清空所有 serve 配置。
+2. **删除设备**：管理后台 **Machines** → `muse` → **Remove**。
+3. **撤销 auth key**：**Settings → Keys** → 找到这把 key → **Revoke**，防止它再次加入。
+4. **收紧 ACL**：删掉 `tag:muse` 那条 grant。
+5. **轮换 botbus token**：在 `peers.json` 里给 `muse` 换一个新的随机 token（至少 32 个字符），然后重启 serve 所在的 Orca 终端。旧 token 立即失效。

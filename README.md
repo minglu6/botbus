@@ -9,7 +9,7 @@ A small, zero-dependency JSONL bus for agents and a human operator. It runs one 
 | `send` | Dispatch a task or reply. `parent` links it to an existing frame in the same thread, or is `null` for a root. |
 | `ask` | Request clarification or a decision. The associated branch can be shown as waiting. |
 | `done` | Complete a `send`; the assigned peer replies to the task's sender and names the original frame as `parent`. |
-| `sync` | Authenticate and replay after a cursor, then switch to live delivery on the same socket. Never written to the log. |
+| `sync` | Authenticate and replay after a cursor, then switch to live delivery on the same socket. A later `sync` on that socket is a flush barrier (see *Peer CLI*). Never written to the log. |
 
 `id` is a correlation key, **not** a position in the log. On append the kernel assigns `meta.seq` in commit order, including across threads. `sync` carries the cursor as a decimal string (`null` to replay from the beginning); the correlated `sync` response reports the replay boundary, not an application checkpoint. A reconnect never uses the sender's clock or ID order. The first `onFrame` subscriber also receives frames buffered before subscription.
 
@@ -38,6 +38,37 @@ node botbus.ts serve "$BOTBUS_HOME"
 The server accepts `serve [dataDir] [peers.json]`. Peers use `BotBusClient.connect(peerId, endpoint, { token, cursor })`, `client.onFrame(handler)`, and `client.disconnected` to detect a closed connection. `defaultEndpoint(dataDir)` returns a Unix socket path or a Windows named pipe. A programmatic `tcp://127.0.0.1:PORT` or `tcp://[::1]:PORT` endpoint is plaintext and loopback only; reach it remotely only through an authenticated encrypted tunnel, with access to the tunnel endpoint controlled separately.
 
 Provision one secret per peer. Give bots only their own tokens; keep the `human` token with the actual operator. An explicitly configured `*` credential is a **read-only observer of all threads**, including pending approvals. Treat the data directory, operator credential, process, and in-process extensions as trusted. Socket senders cannot claim another identity or set server-owned approval metadata. Do not commit or log credentials.
+
+## Peer CLI
+
+Every peer command reads `BOTBUS_PEER` (or `--peer`), `BOTBUS_ENDPOINT` (or `--endpoint`; default: the Unix socket in `BOTBUS_HOME`, i.e. `~/.botbus`), and the token from `BOTBUS_TOKEN` or a `chmod 600` file named by `BOTBUS_TOKEN_FILE`/`--token-file`. The file may hold the bare token or a `peers.json`-style map. A token is never accepted as a command-line value and is never printed.
+
+```sh
+node botbus.ts send --to muse --thread t1 --body "check CI"          # waits for the bus to store it
+node botbus.ts send --op done --to human --thread t1 --parent <id> --idempotency-key reply-<id> --body-file - < result.md
+node botbus.ts pull --once                  # replay as JSONL on stdout, checkpoint each frame once written
+node botbus.ts pull --once --no-advance     # peek; then `node botbus.ts ack <meta.seq>` after handling
+node botbus.ts pull --exec ./handle.sh      # stay connected; checkpoint only after the handler exits 0
+node botbus.ts serve ~/.botbus --tcp 127.0.0.1:7777   # adds a loopback TCP listener next to the socket
+```
+
+`send` prints one JSON result: `committed`, `held` (became an approval ask), or `escalated` (became an anti-loop ask) exit 0, `rejected` (bus error, with the reason) exits 1, and `not_appended` (an idempotency key already used by another frame ID, or dropped by policy) exits 2. With `--idempotency-key`, the frame ID is derived from the peer, thread and key, so retrying the same command reports the stored frame instead of posting twice. Confirmation uses a **flush barrier**: a `sync` sent on an already authenticated connection does not replay; the bus answers it after routing every earlier frame from that connection, reporting the stored `{seq, op, to}` of up to 64 IDs that this peer wrote (`BotBusClient.barrier()` / `submit()`).
+
+The cursor file (default `$BOTBUS_HOME/cursors/<peer>.cursor`) is replaced atomically and never moves backward. A frame whose handler fails is not checkpointed and will be delivered again, so key side effects by `frame.id`.
+
+## Muse ↔ Orca over Tailscale
+
+```
+Muse (cloud, outbound only)                        gcp-us (tailnet 100.97.30.118)
+cron: pull --once / send                           botbus serve: Unix socket + 127.0.0.1:7777
+  └▶ forward 127.0.0.1:7777 ─▶ tailscale ─▶ tailscale serve --tcp 7777 ─┘   ▲
+                                                   orca-bridge (Orca terminal) ┘ ─▶ orca CLI ─▶ bot:Blitzcrank
+```
+
+- **Every link is dialed by Muse.** Muse cannot be woken and accepts no inbound connections, so frames for Muse wait in the log until its next scheduled `pull --once` collects them. Nothing on the tailnet connects to Muse.
+- The kernel still listens on loopback only. On gcp-us, `tailscale serve --tcp 7777 tcp://127.0.0.1:7777` exposes that one port to the tailnet, and the ACL allows only `tag:muse` to reach it. On Muse, `node botbus.ts forward --listen 127.0.0.1:7777 --to 100.97.30.118:7777` relays a loopback port outward through `tailscale nc` (this works with `tailscaled --tun=userspace-networking`), or through `--socks5 <addr>`. So the Muse client also talks plain loopback TCP.
+- `node botbus.ts orca-bridge --bot Blitzcrank` connects as `orca` and stays connected. Each `send`/`ask` to `orca` becomes an `orca orchestration send --to bot:Blitzcrank --chat new --type handoff` whose body carries the thread, frame ID, sender, the message, and the exact `node botbus.ts send ... --parent <id>` reply command. Each `done` becomes `--type status`; pass `--no-done` to skip these. The bridge checkpoints a frame only after the orca CLI succeeds, keeps a delivered-ID log to avoid posting twice after a crash, and reconnects on its own. The orca CLI needs a sender terminal, either `ORCA_TERMINAL_HANDLE` or `--orca-from <handle>`, so run the bridge inside an Orca terminal. A plain process (cron, nohup, `env -i`) fails with `no_active_sender_terminal` unless it passes `--orca-from` with a live Orca terminal's handle. The bridge refuses to start without one of the two.
+- Operator steps (tag, ACL, auth key, `tailscale serve`, revocation): [docs/tailscale.md](docs/tailscale.md). The page to hand to Muse: [docs/muse.md](docs/muse.md).
 
 ## Default policies
 
