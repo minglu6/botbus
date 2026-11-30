@@ -18,6 +18,7 @@ import {
   appendFileSync,
   closeSync,
   fstatSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -69,7 +70,7 @@ const VALID_OPS = new Set<string>(["send", "ask", "done", "sync"]);
 const SAFE_ID_RE = /^[a-zA-Z0-9._-]+$/;
 const CURSOR_RE = /^(0|[1-9][0-9]*)$/;
 const APPROVAL_RESULT_PREFIX = "approval_";
-const SERVER_META = new Set(["seq", "approvedBy", "pendingApproval", "approvalDecision", "hop", "token"]);
+const SERVER_META = new Set(["seq", "approvedBy", "pendingApproval", "approvalDecision", "hop", "token", "withdrawal"]);
 /** Application message kinds in `meta.kind` (e.g. "ping"). Kinds the bus itself writes are reserved. */
 const MESSAGE_KIND_RE = /^[a-z0-9._-]{1,64}$/;
 const RESERVED_KINDS = new Set(["approval", "circuit_breaker"]);
@@ -194,7 +195,7 @@ export class DagStore {
   private readonly byId = new Map<string, Frame>();
   private readonly keys = new Map<string, Set<string>>();
   private readonly ordered: Frame[] = [];
-  /** Withdrawn frame ID -> the recipient's `done` that withdrew it (see `checkWithdrawal`). */
+  /** Withdrawn frame ID -> the recipient's `done` that withdrew it (bus-stamped, see `sealWithdrawal`). */
   private readonly withdrawals = new Map<string, Frame>();
   private writeFailure?: Error;
 
@@ -242,10 +243,14 @@ export class DagStore {
     list.push(frame);
     this.byId.set(frame.id, frame);
     this.ordered.push(frame);
-    const withdrawn = frame.op === "done" && typeof frame.meta.withdraws === "string"
-      ? this.byId.get(frame.meta.withdraws) : undefined;
-    if (withdrawn && withdrawn.thread === frame.thread && withdrawn.to === frame.from && !this.withdrawals.has(withdrawn.id)) {
-      this.withdrawals.set(withdrawn.id, frame);
+    // Only the bus stamp counts, and only if it still holds against the log before this frame
+    // (an older bus did not reserve the field, so a peer could have written it).
+    const stamp = withdrawalStamp(frame);
+    if (stamp && !this.withdrawals.has(stamp.target)) {
+      try {
+        checkWithdrawalRelation(this, frame, stamp.target, stamp.existing);
+        this.withdrawals.set(stamp.target, frame);
+      } catch { /* not a valid withdrawal: ignore the field */ }
     }
     const key = idempotencyKey(frame);
     if (key !== undefined) {
@@ -351,40 +356,87 @@ export type DagView = Pick<DagStore,
 
 // ---- Withdrawals (sender-requested cancels) ----------------------------------
 //
-// A sender asks the recipient to drop its own pending request T with a `send` of `meta.kind:
-// "cancel"` whose parent is T (frame C). If the recipient agrees, it completes C with a `done`
-// carrying `meta.withdraws: T.id`. The bus checks that claim serially with all other writes, keeps
-// it in the log, and never replays a withdrawn frame again, so the log alone is the record.
+// A sender asks the recipient to drop its own pending request T with a plain `send` of
+// `meta.kind: "cancel"` whose parent is T (frame C). If the recipient agrees (its `auto` rule or a
+// person), it completes C with a `done` that requests `meta.withdraws: T.id`. Right before
+// appending any frame, whatever its origin, the bus drops a supplied `meta.withdrawal`, checks the
+// request serially with all other writes, and stamps a valid one as the reserved
+// `meta.withdrawal`. Only that stamp is indexed, filtered from replay, and trusted by readers, so
+// the log alone is the record. The bus can only see replies in the log: a local `ack` is not bus
+// state, so a recipient that already acknowledged T can still withdraw it.
 
 export const CANCEL_KIND = "cancel";
 
-/**
- * Throws unless a frame that carries `meta.withdraws` (or `meta.withdrawExisting`) is a valid
- * withdrawal by `frame.from`. With `withdrawExisting: true` it only confirms an earlier withdrawal.
- */
-export function checkWithdrawal(dag: DagView, frame: Frame): void {
-  const { withdraws, withdrawExisting } = frame.meta;
-  if (withdraws === undefined && withdrawExisting === undefined) return;
-  if (typeof withdraws !== "string" || (withdrawExisting !== undefined && withdrawExisting !== true)) {
-    throw new Error("meta.withdraws must be a frame ID and meta.withdrawExisting must be true if set");
-  }
+export interface WithdrawalStamp {
+  v: 1;
+  /** The withdrawn frame. */
+  target: string;
+  /** The cancel frame this `done` completes. */
+  cancel: string;
+  /** Confirms an earlier withdrawal of the same target. */
+  existing?: true;
+}
+
+/** The bus stamp on a stored frame, if it is well formed and belongs to a `done`. */
+export function withdrawalStamp(frame: Frame): WithdrawalStamp | undefined {
+  const raw = frame.meta.withdrawal as Record<string, unknown> | undefined;
+  if (frame.op !== "done" || !raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  if (Object.keys(raw).some((key) => !["v", "target", "cancel", "existing"].includes(key))) return undefined;
+  if (raw.v !== 1 || typeof raw.target !== "string" || typeof raw.cancel !== "string" || raw.cancel !== frame.parent ||
+      (raw.existing !== undefined && raw.existing !== true)) return undefined;
+  return { v: 1, target: raw.target, cancel: raw.cancel, ...(raw.existing ? { existing: true as const } : {}) };
+}
+
+/** A cancel request: a plain `send` of kind `cancel`. */
+export function isCancelFrame(frame: Frame): boolean {
+  return frame.op === "send" && frame.meta.kind === CANCEL_KIND;
+}
+
+/** Throws unless `frame` (a done by the target's recipient) may withdraw `targetId` now. */
+export function checkWithdrawalRelation(dag: DagView, frame: Frame, targetId: string, existing = false): void {
   if (frame.op !== "done") throw new Error("Only a done can withdraw a frame");
   const cancel = frame.parent === null ? undefined : dag.getFrame(frame.parent);
-  if (!cancel || cancel.op !== "send" || cancel.meta.kind !== CANCEL_KIND || cancel.parent !== withdraws ||
+  if (!cancel || !isCancelFrame(cancel) || cancel.parent !== targetId ||
       cancel.thread !== frame.thread || cancel.to !== frame.from || cancel.from !== frame.to) {
     throw new Error("A withdrawal must complete a cancel whose parent is the withdrawn frame");
   }
-  const target = dag.getFrame(withdraws);
+  if (cancel.meta.risk === "high" || cancel.meta.approvedBy !== undefined) {
+    throw new Error("A cancel that went through approval cannot withdraw a frame");
+  }
+  const target = dag.getFrame(targetId);
   if (!target || target.thread !== frame.thread || target.to !== frame.from || target.from !== cancel.from) {
     throw new Error("Only a request from the cancel's sender to this peer in this thread can be withdrawn");
   }
   if (target.op !== "send" && target.op !== "ask") throw new Error("Only a send or ask can be withdrawn");
   if (target.meta.kind === CANCEL_KIND) throw new Error("A cancel cannot be withdrawn");
+  if (target.meta.pendingApproval !== undefined || target.meta.kind === "approval" || target.meta.kind === "circuit_breaker") {
+    throw new Error("An approval or circuit-breaker request cannot be withdrawn");
+  }
   if (dag.withdrawalOf(target.id)) return;
-  if (withdrawExisting === true) throw new Error("The target was not withdrawn earlier");
+  if (existing) throw new Error("The target was not withdrawn earlier");
   if (dag.childrenOf(target.thread, target.id).some((reply) => reply.from === frame.from)) {
     throw new Error("The target was already answered");
   }
+}
+
+/**
+ * Applied right before a frame is appended: removes any supplied `meta.withdrawal`, and turns a
+ * valid `meta.withdraws` request (with optional `meta.withdrawExisting: true`) into the bus stamp.
+ * Throws if the request is invalid.
+ */
+export function sealWithdrawal(dag: DagView, frame: Frame): Frame {
+  const { withdraws, withdrawExisting, withdrawal, ...meta } = frame.meta;
+  if (withdraws === undefined && withdrawExisting === undefined) {
+    return withdrawal === undefined ? frame : { ...frame, meta: { ...meta } };
+  }
+  if (typeof withdraws !== "string" || (withdrawExisting !== undefined && withdrawExisting !== true)) {
+    throw new Error("meta.withdraws must be a frame ID and meta.withdrawExisting must be true if set");
+  }
+  checkWithdrawalRelation(dag, frame, withdraws, withdrawExisting === true);
+  const stamp: WithdrawalStamp = {
+    v: 1, target: withdraws, cancel: frame.parent as string, ...(withdrawExisting === true ? { existing: true as const } : {}),
+  };
+  return { ...frame, meta: { ...meta, withdrawal: stamp } };
 }
 
 export interface BusContext {
@@ -1004,7 +1056,6 @@ export class BotBusKernel {
               parent.to !== peerId || parent.from !== frame.to)) {
             throw new Error("Only the assigned peer can complete a task for its sender");
           }
-          checkWithdrawal(this.dag, frame);
           await this.route(frame);
         } catch (err) {
           if (socket.destroyed) return;
@@ -1047,8 +1098,7 @@ export class BotBusKernel {
     const cursor = syncFrame.meta.cursor ?? null;
     if (cursor !== null && typeof cursor !== "string") throw new Error("Invalid cursor");
     const watermark = this.dag.latestCursor();
-    // A withdrawn frame never replays: its sender asked for it to be dropped and the peer agreed.
-    let backlog = this.dag.framesAfter(cursor, syncFrame.from).filter((frame) => !this.dag.withdrawalOf(frame.id));
+    let backlog = this.dag.framesAfter(cursor, syncFrame.from);
     for (const ext of this.extensions) {
       if (ext.onSync) {
         const selected = await ext.onSync(syncFrame.from, cursor, [...backlog], {
@@ -1059,6 +1109,9 @@ export class BotBusKernel {
         backlog = backlog.filter((frame) => ids.has(frame.id));
       }
     }
+    // A withdrawn frame never replays. This runs after the extensions so that, e.g., a coalesced
+    // newer task that was withdrawn does not bring back the older one it replaced.
+    backlog = backlog.filter((frame) => !this.dag.withdrawalOf(frame.id));
     if (socket.destroyed) return;
     for (const item of backlog) socket.write(encodeFrameLine(item));
     socket.write(encodeFrameLine(createFrame({
@@ -1076,6 +1129,10 @@ export class BotBusKernel {
   private async route(incoming: Frame, redirects = 0): Promise<void> {
     if (incoming.op === "sync" || this.data.isDuplicate(incoming)) return;
     if (redirects > 16) throw new Error("Too many routing redirects");
+    // A cancel is only for plain, shallow requests: it is refused rather than held or escalated.
+    if (isCancelFrame(incoming) && incoming.meta.risk === "high") {
+      throw new Error("A cancel cannot be high risk; send it as a plain request");
+    }
     let current = incoming;
 
     for (const ext of this.extensions) {
@@ -1083,6 +1140,9 @@ export class BotBusKernel {
       const outcome = await ext.beforeRoute(current, this.ctx);
       if (outcome.action === "drop") return;
       if (outcome.action === "redirect") {
+        if (isCancelFrame(current)) {
+          throw new Error(`A cancel cannot be redirected (${outcome.reason}); it is only for plain, shallow requests`);
+        }
         for (const redirected of outcome.frames) {
           await this.route(redirected, redirects + 1);
         }
@@ -1091,6 +1151,8 @@ export class BotBusKernel {
       current = outcome.frame;
     }
 
+    // Every origin (socket, trusted ingest, extension output) passes this right before the append.
+    current = sealWithdrawal(this.dag, current);
     const stored = this.data.append(current);
     if (!stored) return;
     this.deliver(stored);
@@ -1827,8 +1889,8 @@ export interface OrcaBridgeOptions {
   /**
    * `meta.kind`s that are only logged and checkpointed, never delivered (default `ping`,
    * `ack-request`, `auto:cancel`): a frame of that kind, or an automatic reply with that `meta.auto`
-   * and no explicit kind. `auto:cancel` silences only `done` replies that the bus verified as
-   * withdrawals (`meta.withdraws`), so a cancel request itself is still delivered. Pass `[]` to
+   * and no explicit kind. `auto:cancel` silences only `done` replies that the bus stamped as
+   * withdrawals (`meta.withdrawal`), so a cancel request itself is still delivered. Pass `[]` to
    * deliver everything.
    */
   quietKinds?: string[];
@@ -1903,10 +1965,9 @@ export async function runOrcaBridge(opts: OrcaBridgeOptions): Promise<{ handled:
     const auto = frame.meta.auto;
     if (frame.parent !== null && (frame.op === "done" || frame.op === "send") &&
         typeof auto === "string" && quietKinds.has(auto)) return auto;
-    // `meta.withdraws` on a stored frame was checked by the bus (`checkWithdrawal`): this is the
-    // recipient's done for a kind=cancel send that this peer wrote.
-    if (quietWithdrawals && frame.op === "done" && frame.parent !== null && auto === CANCEL_KIND &&
-        typeof frame.meta.withdraws === "string") return CANCEL_KIND;
+    // `meta.withdrawal` is reserved and stamped by the bus only after checking the withdrawal
+    // (`sealWithdrawal`): this is the recipient's done for a kind=cancel send that this peer wrote.
+    if (quietWithdrawals && auto === CANCEL_KIND && withdrawalStamp(frame) !== undefined) return CANCEL_KIND;
     return undefined;
   }
 
@@ -2162,35 +2223,53 @@ export function evaluateAutoCancel(cancel: Frame, peer: string, pending: Readonl
   return { ok: true, target: id, existing: false };
 }
 
+/** An unreadable lock this old (no writer of ours ever leaves one) is treated as abandoned. */
+const RUN_LOCK_GARBAGE_MS = 30_000;
+
 /**
- * Serializes `auto` runs of one peer on this machine (cursor and reply-log updates). Waits up to
- * `waitMs` for a live holder; a lock left by a dead process is replaced.
+ * Serializes `auto` runs of one peer on this machine (cursor and reply-log updates). The lock is
+ * written completely to a private file first and published with `link`, so it is never seen half
+ * written. Waits up to `waitMs` for a live holder; a lock of a dead process (or an unreadable one
+ * older than 30 s) is replaced, after checking that it is still the same file.
  */
 async function acquireRunLock(path: string, waitMs: number, log: (message: string) => void): Promise<() => void> {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const mine = `${process.pid} ${processStartTime(process.pid) ?? "-"}\n`;
+  const mine = `${process.pid} ${processStartTime(process.pid) ?? "-"} ${randomBytes(8).toString("hex")}\n`;
   const deadline = Date.now() + waitMs;
   for (;;) {
+    const tmp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}`;
+    writeFileSync(tmp, mine, { flag: "wx", mode: 0o600, flush: true });
     try {
-      writeFileSync(path, mine, { flag: "wx", mode: 0o600 });
+      linkSync(tmp, path);
       return () => { if (readLock(path)?.text === mine) unlinkSync(path); };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    } finally {
+      unlinkSync(tmp);
     }
     const held = readLock(path);
     if (!held) continue;
-    const [pidText, started] = held.text.trim().split(" ");
-    const pid = Number(pidText);
-    const live = Number.isInteger(pid) && pid > 0 && processAlive(pid) &&
-      (started === undefined || started === "-" || processStartTime(pid) === undefined || processStartTime(pid) === started);
-    if (!live) {
+    const match = /^(\d+) (\S+) [0-9a-f]{16}\n$/.exec(held.text);
+    let stale: boolean;
+    let holder = "?";
+    if (match) {
+      const pid = Number(match[1]);
+      holder = String(pid);
+      const started = processStartTime(pid);
+      stale = !processAlive(pid) || (match[2] !== "-" && started !== undefined && started !== match[2]);
+    } else {
+      let age = 0;
+      try { age = Date.now() - statSync(path).mtimeMs; } catch { continue; }
+      stale = age > RUN_LOCK_GARBAGE_MS;
+    }
+    if (stale) {
       if (lockMatches(path, held)) {
         unlinkSync(path);
-        log(`removed a stale run lock left by pid ${Number.isInteger(pid) ? pid : "?"}`);
+        log(`removed a stale run lock left by pid ${holder}`);
       }
       continue;
     }
-    if (Date.now() >= deadline) throw new Error(`Another auto run (pid ${pid}) holds ${path}; try again later`);
+    if (Date.now() >= deadline) throw new Error(`Another auto run (pid ${holder}) holds ${path}; try again later`);
     await sleep(50);
   }
 }

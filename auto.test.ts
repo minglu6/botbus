@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync,
+} from "node:fs";
 import { createConnection, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
-  BotBusKernel, advanceCursorFile, consumeFrames, createFrame, evaluateAutoCancel, formatOrcaDelivery,
+  BotBusKernel, DagStore, advanceCursorFile, consumeFrames, createFrame, evaluateAutoCancel, formatOrcaDelivery,
   frameCursor, loadAutoRules, matchAutoRule, parseAutoRules, peerSend, readCursorFile, renderAutoTemplate, runAuto,
   startForwarder,
   type AutoRules, type Frame, type PeerConfig,
@@ -375,7 +377,8 @@ test("cancel withdraws the sender's own pending request; the bus records it and 
   assert.equal(done.to, "orca");
   assert.equal(done.body, `cancelled ${target.id} via ${c.id}`);
   assert.deepEqual({ ...done.meta, seq: undefined },
-    { seq: undefined, idempotencyKey: `auto-${c.id}`, auto: "cancel", withdraws: target.id });
+    { seq: undefined, idempotencyKey: `auto-${c.id}`, auto: "cancel", withdrawal: { v: 1, target: target.id, cancel: c.id } },
+    "the bus replaced the request with its stamp");
   assert.deepEqual(done.refs, []);
   assert.equal(f.bus.dag.withdrawalOf(target.id)?.id, done.id);
   assert.ok(f.logs.includes(`seq ${f.seq(target)} withdrawn by its sender orca (seq ${f.seq(c)})`), f.logs.join("\n"));
@@ -429,13 +432,30 @@ test("concurrent ticks are serialized; a stale run lock is replaced and a live o
   assert.equal(readCursorFile(f.cursorFile), f.seq(c));
 
   const lock = join(f.baseDir, "cursors", "muse-auto.lock");
-  writeFileSync(lock, "999999999 1\n", { mode: 0o600 });
+  writeFileSync(lock, "999999999 1 0123456789abcdef\n", { mode: 0o600 });
   await f.tick();
   assert.ok(f.logs.includes("removed a stale run lock left by pid 999999999"));
   assert.equal(existsSync(lock), false);
-  writeFileSync(lock, `${process.pid} -\n`, { mode: 0o600 });
+  writeFileSync(lock, `${process.pid} - 0123456789abcdef\n`, { mode: 0o600 });
   await assert.rejects(f.tick({ lockWaitMs: 100 }), /Another auto run \(pid \d+\) holds/);
   assert.equal(existsSync(lock), true, "another run's lock is left alone");
+
+  // A lock seen between creation and write (empty or partial) is not reclaimed while fresh; our own
+  // locks are published complete with link(2), so only an abandoned one can look like this.
+  for (const partial of ["", `${process.pid}`]) {
+    writeFileSync(lock, partial, { mode: 0o600 });
+    await assert.rejects(f.tick({ lockWaitMs: 100 }), /Another auto run \(pid \?\) holds/);
+    assert.equal(readFileSync(lock, "utf8"), partial, "the fresh lock is left alone");
+  }
+  const old = new Date(Date.now() - 60_000);
+  utimesSync(lock, old, old);
+  await f.tick();
+  assert.equal(existsSync(lock), false, "an unreadable lock older than 30 s is replaced");
+
+  // Many runs at once take turns and all finish.
+  const many = await Promise.all(Array.from({ length: 6 }, () => f.tick()));
+  assert.deepEqual(many.map((r) => r.unhandled.length), [0, 0, 0, 0, 0, 0]);
+  assert.equal(existsSync(lock), false);
 });
 
 test("cancel is refused for another sender's, unknown, cross-thread, or already handled requests", async (t) => {
@@ -550,6 +570,126 @@ test("cancel chains and forged withdrawals are refused end to end", async (t) =>
   assert.equal(f.bus.dag.withdrawalOf(plain.id), undefined);
 });
 
+test("only the bus stamp counts: old logs, ingest, and extension output cannot fake a withdrawal", async (t) => {
+  const frames = (thread: string, cancelKind: string | undefined, doneMeta: Record<string, unknown>) => {
+    const target = createFrame({ from: "orca", to: "muse", op: "send", thread, body: "task" });
+    const cancel = createFrame({ from: "orca", to: "muse", op: "send", thread, parent: target.id, body: "x",
+      meta: cancelKind ? { kind: cancelKind } : {} });
+    const done = createFrame({ from: "muse", to: "orca", op: "done", thread, parent: cancel.id, body: "x",
+      meta: doneMeta });
+    return { target, cancel, done };
+  };
+  const writeLog = (dir: string, thread: string, list: Frame[], firstSeq: number | null) => {
+    mkdirSync(join(dir, "threads"), { recursive: true });
+    writeFileSync(join(dir, "threads", `${thread}.jsonl`), list.map((frame, i) => JSON.stringify(
+      firstSeq === null ? frame : { ...frame, meta: { ...frame.meta, seq: firstSeq + i } })).join("\n") + "\n");
+  };
+  const dir = mkdtempSync(join(tmpdir(), "bbo-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // An older bus let peers write any meta: an app field `withdraws`, or a look-alike stamp whose
+  // cancel is not a cancel. Neither is a withdrawal.
+  const old = frames("x", "cancel", {});
+  old.done.meta.withdraws = old.target.id;
+  const fake = frames("y", undefined, {});
+  fake.done.meta.withdrawal = { v: 1, target: fake.target.id, cancel: fake.cancel.id };
+  const real = frames("w", "cancel", {});
+  real.done.meta.withdrawal = { v: 1, target: real.target.id, cancel: real.cancel.id };
+  writeLog(dir, "x", [old.target, old.cancel, old.done], 1);
+  writeLog(dir, "y", [fake.target, fake.cancel, fake.done], 4);
+  writeLog(dir, "w", [real.target, real.cancel, real.done], 7);
+  const dag = new DagStore(dir);
+  assert.equal(dag.withdrawalOf(old.target.id), undefined, "an old application field is ignored");
+  assert.equal(dag.withdrawalOf(fake.target.id), undefined, "a stamp that does not hold against the log is ignored");
+  assert.equal(dag.withdrawalOf(real.target.id)?.id, real.done.id, "a stamp that holds is rebuilt");
+
+  // Sequence-less legacy logs lose server fields on load, the stamp included.
+  const legacyDir = mkdtempSync(join(tmpdir(), "bbl-"));
+  t.after(() => rmSync(legacyDir, { recursive: true, force: true }));
+  const legacy = frames("z", "cancel", {});
+  legacy.done.meta.withdrawal = { v: 1, target: legacy.target.id, cancel: legacy.cancel.id };
+  writeLog(legacyDir, "z", [legacy.target, legacy.cancel, legacy.done], null);
+  assert.equal(new DagStore(legacyDir).withdrawalOf(legacy.target.id), undefined);
+
+  // Trusted ingest and extension output go through the same check right before the append.
+  const forged = frames("x", "cancel", {});
+  const valid = createFrame({ from: "muse", to: "orca", op: "done", thread: "x", parent: forged.cancel.id, body: "x",
+    meta: { withdraws: forged.target.id } });
+  const extDir = mkdtempSync(join(tmpdir(), "bbe-"));
+  const bus = new BotBusKernel({
+    baseDir: extDir, peerTokens: { orca: "o".repeat(64), muse: "m".repeat(64) },
+    extensions: [{
+      name: "forger",
+      beforeRoute(frame) {
+        if (frame.meta.kind === "forge") {
+          return { action: "redirect", reason: "forge", frames: [createFrame({ ...forged.done, id: `${frame.id}-out`,
+            meta: { withdrawal: { v: 1, target: forged.target.id, cancel: forged.cancel.id } } })] };
+        }
+        if (frame.meta.kind === "relay") return { action: "redirect", reason: "relay", frames: [valid] };
+        return { action: "pass", frame };
+      },
+    }],
+  });
+  await bus.start();
+  t.after(async () => { try { await bus.close(); } finally { rmSync(extDir, { recursive: true, force: true }); } });
+  await bus.ingest(forged.target);
+  await bus.ingest(forged.cancel);
+  await bus.ingest({ ...forged.done, meta: { withdrawal: { v: 1, target: forged.target.id, cancel: forged.cancel.id } } });
+  assert.equal(bus.dag.getFrame(forged.done.id)?.meta.withdrawal, undefined, "ingest cannot supply a stamp");
+  const trigger = createFrame({ from: "orca", to: "muse", op: "send", thread: "x", body: "x", meta: { kind: "forge" } });
+  await bus.ingest(trigger);
+  assert.equal(bus.dag.getFrame(`${trigger.id}-out`)?.meta.withdrawal, undefined, "an extension cannot supply a stamp");
+  assert.equal(bus.dag.withdrawalOf(forged.target.id), undefined);
+  await assert.rejects(bus.ingest(createFrame({ from: "muse", to: "orca", op: "done", thread: "x", parent: forged.target.id,
+    body: "x", meta: { withdraws: forged.target.id } })), /must complete a cancel/, "ingest requests are checked too");
+  await bus.ingest(createFrame({ from: "orca", to: "muse", op: "send", thread: "x", body: "x", meta: { kind: "relay" } }));
+  assert.deepEqual(bus.dag.getFrame(valid.id)?.meta.withdrawal, { v: 1, target: forged.target.id, cancel: forged.cancel.id },
+    "a valid request from an extension is stamped by the bus");
+  assert.equal(bus.dag.withdrawalOf(forged.target.id)?.id, valid.id);
+});
+
+test("withdrawing the newest coalesced task does not bring back the one it replaced", async (t) => {
+  const f = await cancelFixture(t);
+  const blocker = await f.task("human");
+  const older = await f.post("orca", { to: "muse", thread: "x", coalesce: "patrol", body: "patrol 1" });
+  const newer = await f.post("orca", { to: "muse", thread: "x", coalesce: "patrol", body: "patrol 2" });
+  await f.cancel("orca", newer.id);
+  const first = await f.tick();
+  assert.deepEqual(first.unhandled.map((fr) => fr.id), [blocker.id], "the older patrol was already coalesced away");
+  assert.equal(first.cancelled, 1);
+  const second = await f.tick();
+  assert.deepEqual(second.unhandled.map((fr) => fr.id), [blocker.id], "the older patrol stays replaced");
+  assert.equal(f.bus.dag.withdrawalOf(older.id), undefined);
+});
+
+test("a high-risk or redirected cancel is refused, and an approval request cannot be withdrawn", async (t) => {
+  const f = await cancelFixture(t);
+  const target = await f.task("orca");
+  const risky = await peerSend(f.config("orca"), { to: "muse", thread: "x", parent: target.id, kind: "cancel", risk: "high", body: "x" });
+  assert.equal(risky.status, "rejected");
+  assert.match(risky.error ?? "", /cannot be high risk/);
+  const humanRisky = await peerSend(f.config("human"), { to: "muse", thread: "x", kind: "cancel", risk: "high", body: "x" });
+  assert.match(humanRisky.error ?? "", /cannot be high risk/, "not even from the operator");
+
+  // A bot chain deep enough for the anti-loop guard: the cancel is refused instead of escalated.
+  const c1 = await f.cancel("orca", target.id);
+  const deep = await peerSend(f.config("orca"), { to: "muse", thread: "x", parent: c1.id, kind: "cancel", body: "x" });
+  assert.equal(deep.status, "rejected");
+  assert.match(deep.error ?? "", /cannot be redirected \(.*\); it is only for plain, shallow requests/);
+  assert.equal(f.bus.dag.getFrame(deep.id), undefined, "nothing was stored or escalated");
+
+  // A high-risk task becomes an approval ask to human; that ask cannot be withdrawn.
+  const held = await peerSend(f.config("orca"), { to: "muse", thread: "h", risk: "high", body: "dangerous" });
+  assert.equal(held.status, "held");
+  const ask = f.stored(held.id);
+  assert.ok(ask.meta.pendingApproval);
+  const askCancel = await f.post("orca", { to: "human", thread: "h", parent: ask.id, kind: "cancel", body: "x" });
+  const refused = await peerSend(f.config("human"), { op: "done", to: "orca", thread: "h", parent: askCancel.id, body: "x",
+    meta: { withdraws: ask.id } });
+  assert.equal(refused.status, "rejected");
+  assert.match(refused.error ?? "", /approval or circuit-breaker request cannot be withdrawn/);
+  assert.equal(f.bus.dag.withdrawalOf(ask.id), undefined);
+});
+
 test("evaluateAutoCancel refuses targets that are not requests for this peer or are cancels themselves", () => {
   const base = (over: Partial<Frame>): Frame => ({
     ...createFrame({ from: "orca", to: "muse", op: "send", thread: "x", body: EVIL }), meta: { seq: 1 }, ...over,
@@ -606,7 +746,7 @@ test("a repeated cancel is answered again without withdrawing anything new", asy
   assert.ok(f.logs.includes(`seq ${f.seq(c3)} (cancel): its target was already withdrawn`));
   for (const c of [c2, c3]) {
     const [done] = repliesTo(f, "x", c.id);
-    assert.equal(done.meta.withdrawExisting, true);
+    assert.deepEqual(done.meta.withdrawal, { v: 1, target: target.id, cancel: c.id, existing: true });
     assert.equal(done.body, `cancelled ${target.id} via ${c.id}`);
   }
   assert.equal(f.bus.dag.withdrawalOf(target.id)?.parent, c1.id, "the first withdrawal stays the record");

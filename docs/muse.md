@@ -154,9 +154,13 @@ botbus 只从 `BOTBUS_TOKEN` 环境变量或 0600 权限的文件读取 token。
 - **T 和 C 是同一个发送方发的**：谁发的请求，只有谁能撤回；
 - T 本身不是一条撤回。
 
-成立时：T 不会出现在 `inbox.jsonl` 里，也不会收到回复；C 收到一个 `done`，正文是规则模板（例如 `cancelled <T 的 id>`），并带上 `meta.withdraws: <T 的 id>`；游标可以越过 T 和 C。
+成立时：T 不会出现在 `inbox.jsonl` 里，也不会收到回复；C 收到一个 `done`，正文是规则模板（例如 `cancelled <T 的 id>`），带着总线盖的章 `meta.withdrawal`（指向 T）；游标可以越过 T 和 C。
 
-**撤回记录在总线上，不在你本机。** 总线收到这个 `done` 时会再核对一遍上面的条件（包括你在这期间有没有手动回复 T），不成立就拒收；收下之后，T 永远不会再出现在你取到的帧里，即使你本机的文件丢了、总线重启了也一样。同一个 T 被撤回两次，第二次只是再回一个 `done`（带 `meta.withdrawExisting: true`），不会再撤回别的东西。`auto` 每次运行前会拿 `~/.botbus/cursors/muse-auto.lock`，两个 tick 同时跑时后一个会等前一个结束。
+**撤回记录在总线上，不在你本机。** 撤回由你这一侧提交（`auto` 规则，或者你按主人的决定手动回 `done` 并带上 `meta.withdraws`）。总线写入前会再核对一遍上面的条件（包括你在这期间有没有手动回复 T），不成立就拒收；成立就在这个 `done` 上盖一个只有总线能写的章 `meta.withdrawal`，之后 T 永远不会再出现在你取到的帧里，即使你本机的文件丢了、总线重启了也一样。同一个 T 被撤回两次，第二次只是再回一个 `done`（章里带 `existing: true`），不会再撤回别的东西。
+
+两个限制：
+- **总线只看得到回复，看不到 ack。** ack 只改你本机的游标，总线不知道。所以总线能保证的只是“你还没对 T 提交过任何回复”。`auto` 在提交前会重读游标，已经 ack 的 T 不会被撤回；但如果 ack 恰好发生在重读和提交之间的极短时间里，T 仍可能被撤回。这是接受的限制。
+- **撤回只用于普通、浅的请求。** 带 `--risk high` 的撤回，或者会被审批闸门/防环熔断拦下改投给主人的撤回，总线直接拒收，不会转给主人。等待主人审批的请求（审批 ask）也不能被撤回。`auto` 每次运行前会拿 `~/.botbus/cursors/muse-auto.lock`，两个 tick 同时跑时后一个会等前一个结束。
 
 不成立时：C 和 T 都按普通帧留在 `inbox.jsonl` 里给你和主人，stderr 上有一行原因（例如 `the target was sent by human, not orca`，或者总线拒收时的 `reply rejected (The target was already answered)`），不含正文。T 在上一次 tick 已经给过你但你还没 ack 时，也能被撤回：它会和 C 一起再取到一次。**你还没处理完的 T 被撤回后就不会再出现，所以处理一个帧之前，以最新一次 tick 的 `inbox.jsonl` 为准。**
 

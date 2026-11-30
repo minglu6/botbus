@@ -416,13 +416,17 @@ test("orca-bridge silences only bus-verified withdrawals by default and still de
     assert.equal(result.status, "committed", result.error);
     return result.id;
   };
-  // orca withdraws its own task through muse's auto: the done carries a bus-checked meta.withdraws.
+  // orca withdraws its own task through muse's auto: the bus turns meta.withdraws into its stamp.
   const task = await send("orca", { to: "muse", thread: "c", body: "task" });
   const cancel = await send("orca", { to: "muse", thread: "c", parent: task, kind: "cancel", body: "x" });
   await send("muse", { op: "done", to: "orca", thread: "c", parent: cancel, body: "cancelled SECRET-BODY",
     meta: { auto: "cancel", withdraws: task, idempotencyKey: `auto-${cancel}` } });
-  // Look-alikes that only set meta.auto are delivered.
+  // Look-alikes that only set meta.auto are delivered, and peers cannot write the stamp.
   const other = await send("orca", { to: "muse", thread: "c", body: "other task" });
+  const forged = await peerSend(f.config("muse"), { op: "done", to: "orca", thread: "c", parent: other, body: "x",
+    meta: { auto: "cancel", withdrawal: { v: 1, target: task, cancel: other } } });
+  assert.equal(forged.status, "rejected");
+  assert.match(forged.error ?? "", /reserved server fields/);
   const fakeDone = await send("muse", { op: "done", to: "orca", thread: "c", parent: other, body: "x", meta: { auto: "cancel" } });
   const fakeSend = await send("muse", { to: "orca", thread: "c", parent: other, body: "x", meta: { auto: "cancel" } });
   // muse withdrawing its own request to orca is a cancel request, delivered as usual.
