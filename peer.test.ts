@@ -7,8 +7,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
-  BotBusClient, BotBusKernel, advanceCursorFile, consumeFrames, createFrame, formatOrcaDelivery,
-  frameCursor, orcaCliDeliver, OrcaChatGoneError, peerSend, readCursorFile, runOrcaBridge, startForwarder,
+  BotBusClient, BotBusKernel, DEFAULT_QUIET_KINDS, advanceCursorFile, checkQuietKind, consumeFrames, createFrame,
+  formatOrcaDelivery, frameCursor, orcaCliDeliver, OrcaChatGoneError, peerSend, readCursorFile, runOrcaBridge,
+  startForwarder,
   type Frame, type OrcaDeliverTarget, type OrcaDelivery, type PeerConfig,
 } from "./botbus.ts";
 
@@ -406,6 +407,47 @@ test("orca-bridge logs and checkpoints quiet kinds (and replies to them) without
   assert.match(quiet[0], /^quiet done \S+ from muse \[ops\] \(kind ping, seq 2\): not delivered$/);
   assert.match(quiet[1], /^quiet send \S+ from muse \[ops\] \(kind ack-request, seq 3\): not delivered$/);
   assert.equal(notes.some((m) => m.includes("SECRET-BODY")), false, "the log never carries a body");
+});
+
+test("orca-bridge silences only bus-verified withdrawals by default and still delivers cancel requests", async (t) => {
+  const f = await fixture(t);
+  const send = async (peer: string, opts: Parameters<typeof peerSend>[1]) => {
+    const result = await peerSend(f.config(peer), opts);
+    assert.equal(result.status, "committed", result.error);
+    return result.id;
+  };
+  // orca withdraws its own task through muse's auto: the bus turns meta.withdraws into its stamp.
+  const task = await send("orca", { to: "muse", thread: "c", body: "task" });
+  const cancel = await send("orca", { to: "muse", thread: "c", parent: task, kind: "cancel", body: "x" });
+  await send("muse", { op: "done", to: "orca", thread: "c", parent: cancel, body: "cancelled SECRET-BODY",
+    meta: { auto: "cancel", withdraws: task, idempotencyKey: `auto-${cancel}` } });
+  // Look-alikes that only set meta.auto are delivered, and peers cannot write the stamp.
+  const other = await send("orca", { to: "muse", thread: "c", body: "other task" });
+  const forged = await peerSend(f.config("muse"), { op: "done", to: "orca", thread: "c", parent: other, body: "x",
+    meta: { auto: "cancel", withdrawal: { v: 1, target: task, cancel: other } } });
+  assert.equal(forged.status, "rejected");
+  assert.match(forged.error ?? "", /reserved server fields/);
+  const fakeDone = await send("muse", { op: "done", to: "orca", thread: "c", parent: other, body: "x", meta: { auto: "cancel" } });
+  const fakeSend = await send("muse", { to: "orca", thread: "c", parent: other, body: "x", meta: { auto: "cancel" } });
+  // muse withdrawing its own request to orca is a cancel request, delivered as usual.
+  const ownTask = await send("muse", { to: "orca", thread: "c", body: "muse task" });
+  const withdraw = await send("muse", { to: "orca", thread: "c", parent: ownTask, kind: "cancel", body: "withdraw" });
+
+  const orca = delivered();
+  const notes: string[] = [];
+  await runOrcaBridge({
+    config: f.config("orca"), deliver: orca.deliver, cursorFile: join(f.baseDir, "cursors", "qc.cursor"),
+    dedupeFile: join(f.baseDir, "cursors", "qc.delivered"), chatMapFile: join(f.baseDir, "cursors", "qc.chats.json"),
+    once: true, log: (m) => notes.push(m),
+  });
+  assert.deepEqual(orca.calls.map((d) => d.frame.id), [fakeDone, fakeSend, ownTask, withdraw]);
+  assert.deepEqual(notes.filter((m) => m.startsWith("quiet ")).map((m) => m.replace(/ \S+ from/, " ID from")),
+    ["quiet done ID from muse [c] (kind cancel, seq 3): not delivered"]);
+  assert.equal(notes.some((m) => m.includes("SECRET-BODY")), false);
+  assert.deepEqual(DEFAULT_QUIET_KINDS, ["ping", "ack-request", "auto:cancel"]);
+  assert.equal(checkQuietKind("auto:cancel"), "auto:cancel");
+  assert.throws(() => checkQuietKind("auto:ping"), /Only "auto:cancel" is supported/);
+  assert.throws(() => checkQuietKind("auto:"), /Only "auto:cancel"/);
 });
 
 test("orca-bridge CLI accepts an empty --quiet-kinds override", posixOnly, async (t) => {
