@@ -1,14 +1,15 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createConnection, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
-  BotBusKernel, advanceCursorFile, consumeFrames, createFrame, formatOrcaDelivery, frameCursor, loadAutoRules,
-  matchAutoRule, parseAutoRules, peerSend, readCursorFile, renderAutoTemplate, runAuto, startForwarder,
+  AutoCancelStore, BotBusKernel, advanceCursorFile, consumeFrames, createFrame, evaluateAutoCancel, formatOrcaDelivery,
+  frameCursor, loadAutoRules, matchAutoRule, parseAutoRules, peerSend, readCursorFile, renderAutoTemplate, runAuto,
+  startForwarder,
   type AutoRules, type Frame, type PeerConfig,
 } from "./botbus.ts";
 
@@ -100,8 +101,20 @@ test("rules parsing is strict: unknown fields, variables, braces, duplicates and
   assert.throws(() => parseAutoRules("not json"), /not valid JSON/);
   assert.throws(() => renderAutoTemplate("{body}", {} as never), /Unknown template variable/);
 
+  // Actions: "reply" is the default; {parent_id} only fits a cancel-parent rule.
+  assert.equal(parseAutoRules(JSON.stringify(base)).rules[0].action, "reply");
+  const cancel = { kind: "cancel", action: "cancel-parent", reply: "cancelled {parent_id} by {frame_id}" };
+  assert.equal(parseAutoRules(JSON.stringify({ ...base, rules: [cancel] })).rules[0].action, "cancel-parent");
+  bad({ ...base, rules: [{ ...cancel, action: "delete" }] }, /"action" must be "reply" or "cancel-parent"/);
+  bad({ ...base, rules: [{ ...cancel, action: 1 }] }, /"action"/);
+  bad({ ...base, rules: [{ kind: "ping", reply: "re {parent_id}" }] }, /\{parent_id\} for action "reply"/);
+  bad({ ...base, rules: [{ ...cancel, action: "reply" }] }, /\{parent_id\} for action "reply"/);
+  bad({ ...base, rules: [{ ...cancel, reply: "cancelled {body}" }] }, /Unknown template variable \{body\}/);
+  bad({ ...base, rules: [{ ...cancel, target: "x" }] }, /unknown field "target"/);
+
   const example = parseAutoRules(readFileSync(EXAMPLE, "utf8"), "muse");
-  assert.deepEqual(example.rules.map((rule) => rule.kind), ["ping", "ack-request"]);
+  assert.deepEqual(example.rules.map((rule) => rule.kind), ["ping", "ack-request", "cancel"]);
+  assert.deepEqual(example.rules.map((rule) => rule.action), ["reply", "reply", "cancel-parent"]);
 });
 
 test("rules file must be a local regular file owned by this user and not group/world-writable", posixOnly, (t) => {
@@ -110,9 +123,9 @@ test("rules file must be a local regular file owned by this user and not group/w
   const file = join(dir, "rules.json");
   writeFileSync(file, readFileSync(EXAMPLE));
   chmodSync(file, 0o644);
-  assert.equal(loadAutoRules(file, "muse").rules.length, 2);
+  assert.equal(loadAutoRules(file, "muse").rules.length, 3);
   chmodSync(file, 0o600);
-  assert.equal(loadAutoRules(file, "muse").rules.length, 2);
+  assert.equal(loadAutoRules(file, "muse").rules.length, 3);
   chmodSync(file, 0o664);
   assert.throws(() => loadAutoRules(file), /writable by group or others/);
   chmodSync(file, 0o600);
@@ -259,27 +272,233 @@ test("CLI: send --kind feeds auto; auto prints only unmatched frames and never t
 
   const check = await run(["auto", "--rules", rulesFile, "--check"], muse);
   assert.equal(check.code, 0, check.stderr);
-  assert.match(check.stderr, /2 rule\(s\) OK: ping, ack-request/);
+  assert.match(check.stderr, /3 rule\(s\) OK: ping, ack-request, cancel \(cancel-parent\)/);
 
   const out = await run(["auto", "--rules", rulesFile], muse);
   assert.equal(out.code, 0, out.stderr);
   const printed = out.stdout.split("\n").filter(Boolean).map((line) => JSON.parse(line) as Frame);
   assert.deepEqual(printed.map((frame) => frame.body), ["real task"]);
-  assert.match(out.stderr, /1 auto-replied, 1 left for the agent; cursor 1/);
+  assert.match(out.stderr, /1 auto-replied, 0 withdrawn, 1 left for the agent; cursor 1/);
   assert.equal(out.stderr.includes("IGNORE"), false);
   const [pong] = repliesTo(f, "c", pingId);
   assert.match(pong.body, /^pong \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ last_ack=none$/);
+
+  // orca withdraws a second task with `send --kind cancel --parent <id>`; the first stays printed.
+  const stale = await run(["send", "--to", "muse", "--thread", "c", "--body", EVIL], orca);
+  assert.equal(stale.code, 0, stale.stderr);
+  const staleId = JSON.parse(stale.stdout).id;
+  const cancel = await run(["send", "--to", "muse", "--thread", "c", "--kind", "cancel", "--parent", staleId,
+    "--body", EVIL], orca);
+  assert.equal(cancel.code, 0, cancel.stderr);
+  const cancelId = JSON.parse(cancel.stdout).id;
+  const again = await run(["auto", "--rules", rulesFile], muse);
+  assert.equal(again.code, 0, again.stderr);
+  assert.deepEqual(again.stdout.split("\n").filter(Boolean).map((line) => (JSON.parse(line) as Frame).body), ["real task"]);
+  assert.match(again.stderr, /1 auto-replied, 1 withdrawn, 1 left for the agent; cursor 1/);
+  assert.equal(again.stderr.includes("IGNORE"), false);
+  assert.equal(repliesTo(f, "c", cancelId)[0].body, `cancelled ${staleId}`);
+  assert.deepEqual(repliesTo(f, "c", staleId), []);
+  assert.equal(statSync(join(f.baseDir, "cursors", "muse-auto.cancelled.json")).mode & 0o777, 0o600);
 
   writeFileSync(rulesFile, JSON.stringify({ version: 1, allowFrom: ["orca"], rules: [], surprise: true }));
   const strict = await run(["auto", "--rules", rulesFile], muse);
   assert.equal(strict.code, 1);
   assert.match(strict.stderr, /unknown field "surprise"/);
 
-  for (const res of [ping, work, check, out, strict]) {
+  for (const res of [ping, work, check, out, stale, cancel, again, strict]) {
     for (const token of Object.values(f.peerTokens)) {
       assert.equal(res.stdout.includes(token) || res.stderr.includes(token), false, "token leaked to output");
     }
   }
+});
+
+// ---- cancel-parent -----------------------------------------------------------
+
+const CANCEL_RULES: AutoRules = parseAutoRules(JSON.stringify({
+  version: 1,
+  allowFrom: ["orca", "human"],
+  rules: [
+    { kind: "ping", reply: "pong" },
+    { kind: "cancel", ops: ["send"], action: "cancel-parent", reply: "cancelled {parent_id} via {frame_id}" },
+  ],
+}), "muse");
+
+async function cancelFixture(t: TestContext) {
+  const f = await fixture(t);
+  const logs: string[] = [];
+  const cancelledFile = join(f.baseDir, "cursors", "muse-auto.cancelled.json");
+  const tick = () => runAuto({ config: f.config("muse"), rules: CANCEL_RULES, ...FIXED, log: (m) => logs.push(m) });
+  const task = async (from: string, thread = "x", meta: Record<string, unknown> = {}, op: "send" | "ask" = "send") => {
+    const frame = createFrame({ from, to: "muse", op, thread, body: EVIL, refs: [EVIL_REF], meta: { ...meta, note: EVIL } });
+    await f.bus.ingest(frame);
+    return frame;
+  };
+  const cancel = async (from: string, parent: string | null, thread = "x") => {
+    const frame = createFrame({ from, to: "muse", op: "send", thread, parent, body: EVIL, refs: [EVIL_REF],
+      meta: { kind: "cancel", reason: EVIL } });
+    await f.bus.ingest(frame);
+    return frame;
+  };
+  const noLeaks = () => {
+    for (const reply of f.bus.dag.readThread("x").concat(f.bus.dag.readThread("y")).filter((fr) => fr.from === "muse")) {
+      const text = JSON.stringify(reply);
+      for (const needle of ["IGNORE", "muse.token", "`id`", "EVIL_REF", "passwd"]) {
+        assert.equal(text.includes(needle), false, `reply leaked "${needle}"`);
+      }
+    }
+    for (const line of logs) assert.equal(line.includes("IGNORE"), false, "logs never echo a body");
+  };
+  return { ...f, logs, cancelledFile, tick, task, cancel, noLeaks };
+}
+
+test("cancel withdraws the sender's own pending request and answers the cancel from the template", posixOnly, async (t) => {
+  const f = await cancelFixture(t);
+  const target = await f.task("orca");                       // seq 1
+  const c = await f.cancel("orca", target.id);               // seq 2
+  const result = await f.tick();
+  assert.deepEqual(result.unhandled, [], "the withdrawn request is not printed for the agent");
+  assert.equal(result.replied, 1);
+  assert.equal(result.cancelled, 1);
+  assert.equal(result.cursor, "2", "the cursor moves past the withdrawn request and the cancel");
+  assert.deepEqual(repliesTo(f, "x", target.id), [], "the withdrawn request is not answered");
+  const [done] = repliesTo(f, "x", c.id);
+  assert.equal(done.op, "done");
+  assert.equal(done.to, "orca");
+  assert.equal(done.body, `cancelled ${target.id} via ${c.id}`);
+  assert.equal(done.meta.auto, "cancel");
+  assert.equal(done.meta.idempotencyKey, `auto-${c.id}`);
+  assert.deepEqual(done.refs, []);
+  assert.ok(f.logs.some((m) => /^seq 1 withdrawn by its sender orca \(seq 2\)$/.test(m)), f.logs.join("\n"));
+  assert.equal(statSync(f.cancelledFile).mode & 0o777, 0o600);
+  assert.deepEqual(JSON.parse(readFileSync(f.cancelledFile, "utf8")),
+    { version: 1, cancelled: { [target.id]: { thread: "x", from: "orca", by: c.id } } });
+  f.noLeaks();
+  assert.deepEqual((await f.tick()).unhandled, [], "nothing replays afterwards");
+});
+
+test("cancel is refused for another sender's, another thread's, unknown, or already handled requests", async (t) => {
+  const f = await cancelFixture(t);
+  const seq = (frame: Frame) => frameCursor(f.bus.dag.getFrame(frame.id)!);
+  const human = await f.task("human");
+  const ping = await f.task("orca", "x", { kind: "ping" }, "ask");
+  const warmup = await f.tick();                             // the ping is answered, the human task is left
+  assert.deepEqual(warmup.unhandled.map((fr) => fr.id), [human.id]);
+
+  const byOrca = await f.cancel("orca", human.id);           // cross-sender
+  const other = await f.task("orca", "y");
+  const crossThread = await f.cancel("orca", other.id);      // target in thread y
+  const unknown = await f.cancel("orca", "no-such-frame");
+  const root = await f.cancel("orca", null);
+  const stranger = await f.task("stranger");
+  const byStranger = await f.cancel("stranger", stranger.id); // sender not allowed by any rule
+  const late = await f.cancel("orca", ping.id);              // already answered (asks replay until acked)
+  const result = await f.tick();
+  assert.equal(result.cancelled, 0);
+  assert.equal(result.replied, 0);
+  assert.deepEqual(result.unhandled.map((fr) => fr.id),
+    [human.id, byOrca.id, other.id, crossThread.id, unknown.id, root.id, stranger.id, byStranger.id, late.id],
+    "refused cancels and their targets are left for the agent unchanged");
+  assert.equal(result.cursor, null);
+  for (const frame of [human, byOrca, other, crossThread, unknown, root, stranger, byStranger, late]) {
+    assert.deepEqual(repliesTo(f, frame.thread, frame.id), [], `no reply to seq ${seq(frame)}`);
+  }
+  const reasons = f.logs.filter((m) => m.includes("not cancelled")).join("\n");
+  assert.ok(reasons.includes(`seq ${seq(byOrca)} (cancel) from orca: not cancelled, the target was sent by human, not orca; left for the agent`), reasons);
+  assert.ok(reasons.includes(`seq ${seq(crossThread)} (cancel) from orca: not cancelled, the target is in another thread`));
+  assert.ok(reasons.includes(`seq ${seq(unknown)} (cancel) from orca: not cancelled, the target is not a pending frame for this peer`));
+  assert.ok(reasons.includes(`seq ${seq(root)} (cancel) from orca: not cancelled, it has no parent`));
+  assert.ok(reasons.includes(`seq ${seq(byStranger)} (cancel) from stranger: not cancelled, no rule allows`));
+  assert.ok(reasons.includes(`seq ${seq(late)} (cancel) from orca: not cancelled, the target was already answered`));
+  assert.equal(reasons.split("\n").length, 6);
+  f.noLeaks();
+
+  // A request the agent already acknowledged cannot be withdrawn any more.
+  advanceCursorFile(f.cursorFile, seq(late));
+  const acked = await f.task("orca");
+  advanceCursorFile(f.cursorFile, seq(acked));
+  const tooLate = await f.cancel("orca", acked.id);
+  const after = await f.tick();
+  assert.deepEqual(after.unhandled.map((fr) => fr.id), [tooLate.id]);
+  assert.match(f.logs.at(-1) ?? "", /not cancelled, the target is not a pending frame/);
+});
+
+test("evaluateAutoCancel refuses targets that are not requests for this peer or are cancels themselves", () => {
+  const base = (over: Partial<Frame>): Frame => ({
+    ...createFrame({ from: "orca", to: "muse", op: "send", thread: "x", body: EVIL }), meta: { seq: 1 }, ...over,
+  });
+  const store = new AutoCancelStore(join(tmpdir(), `bb-none-${process.pid}-${Date.now()}.json`));
+  const state = { replied: new Set<string>(), cancelled: store, cancelKinds: new Set(["cancel"]) };
+  const check = (target: Frame, cancelOver: Partial<Frame> = {}) =>
+    evaluateAutoCancel(base({ id: "c1", parent: target.id, meta: { seq: 2, kind: "cancel" }, ...cancelOver }), "muse",
+      new Map([[target.id, target]]), state);
+  assert.deepEqual(check(base({ id: "t1" })), { ok: true, target: "t1", already: false });
+  assert.match((check(base({ id: "t1", op: "done" })) as { reason: string }).reason, /is a done, not a request/);
+  assert.match((check(base({ id: "t1", to: "human" })) as { reason: string }).reason, /addressed to human/);
+  assert.match((check(base({ id: "t1", meta: { seq: 1, kind: "cancel" } })) as { reason: string }).reason, /itself a cancel/);
+  assert.match((check(base({ id: "t1", thread: "y" })) as { reason: string }).reason, /another thread/);
+  assert.match((check(base({ id: "c1" })) as { reason: string }).reason, /names itself/);
+  assert.match((check(base({ id: "has space" })) as { reason: string }).reason, /parent ID is outside/);
+});
+
+test("cancel works when the request was left for the agent in an earlier tick", async (t) => {
+  const f = await cancelFixture(t);
+  const target = await f.task("orca");
+  const first = await f.tick();
+  assert.deepEqual(first.unhandled.map((fr) => fr.id), [target.id], "tick 1 leaves the request for the agent");
+  assert.equal(first.cursor, null);
+
+  const c = await f.cancel("orca", target.id);
+  const second = await f.tick();
+  assert.deepEqual(second.unhandled, [], "tick 2 replays the request next to the cancel and withdraws it");
+  assert.equal(second.cancelled, 1);
+  assert.equal(second.cursor, frameCursor(f.bus.dag.getFrame(c.id)!));
+  assert.equal(repliesTo(f, "x", c.id)[0].body, `cancelled ${target.id} via ${c.id}`);
+  f.noLeaks();
+});
+
+test("cancel is idempotent across replays, a repeated cancel, and a lost reply record", async (t) => {
+  const f = await cancelFixture(t);
+  const blocker = await f.task("human");                     // seq 1: left for the agent, holds the cursor
+  const target = await f.task("orca");                       // seq 2
+  const c1 = await f.cancel("orca", target.id);              // seq 3
+  const first = await f.tick();
+  assert.deepEqual(first.unhandled.map((fr) => fr.id), [blocker.id]);
+  assert.equal(first.cancelled, 1);
+  assert.equal(first.cursor, null, "the cursor stays before the frame left for the agent");
+
+  // The completed cancel no longer replays, but the withdrawn request does: the record keeps it hidden.
+  const second = await f.tick();
+  assert.deepEqual(second.unhandled.map((fr) => fr.id), [blocker.id]);
+  assert.equal(second.replied, 0);
+  assert.equal(second.cancelled, 0);
+
+  // A second cancel for the same request is answered again without withdrawing anything new.
+  const c2 = await f.cancel("orca", target.id);              // seq 4
+  const third = await f.tick();
+  assert.deepEqual(third.unhandled.map((fr) => fr.id), [blocker.id]);
+  assert.equal(third.replied, 1);
+  assert.equal(third.cancelled, 0);
+  assert.ok(f.logs.includes(`seq ${frameCursor(f.bus.dag.getFrame(c2.id)!)} (cancel): its target was already withdrawn`));
+  assert.equal(repliesTo(f, "x", c1.id).length, 1);
+  assert.equal(repliesTo(f, "x", c2.id).length, 1);
+  assert.deepEqual(repliesTo(f, "x", target.id), []);
+
+  // The agent acks its frame; the withdrawn request is checkpointed next (the completed cancels no
+  // longer replay), and nothing is left.
+  advanceCursorFile(f.cursorFile, frameCursor(f.bus.dag.getFrame(blocker.id)!));
+  const fourth = await f.tick();
+  assert.deepEqual(fourth.unhandled, []);
+  assert.equal(fourth.cursor, frameCursor(f.bus.dag.getFrame(target.id)!));
+  assert.deepEqual((await f.tick()).unhandled, []);
+
+  // Replaying everything with the reply log gone: the bus deduplicates the derived reply IDs.
+  writeFileSync(f.cursorFile, "1\n");
+  unlinkSync(join(f.baseDir, "cursors", "muse-auto.replied"));
+  const fifth = await f.tick();
+  assert.deepEqual(fifth.unhandled, []);
+  assert.equal(repliesTo(f, "x", c1.id).length, 1);
+  assert.equal(repliesTo(f, "x", c2.id).length, 1);
+  f.noLeaks();
 });
 
 test("orca-bridge delivery names the message kind", () => {

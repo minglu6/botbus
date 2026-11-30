@@ -1773,7 +1773,9 @@ export interface OrcaBridgeOptions {
   forwardDone?: boolean;
   /**
    * `meta.kind`s that are only logged and checkpointed, never delivered (default `ping`,
-   * `ack-request`): a frame of that kind, or an automatic reply with that `meta.auto` and no explicit kind. Pass `[]` to deliver everything.
+   * `ack-request`, `auto:cancel`): a frame of that kind, or an automatic reply with that `meta.auto`
+   * and no explicit kind. `auto:<kind>` silences only the automatic replies, so a request of that
+   * kind is still delivered. Pass `[]` to deliver everything.
    */
   quietKinds?: string[];
   /**
@@ -1792,7 +1794,13 @@ export interface OrcaBridgeOptions {
 }
 
 const DEDUPE_KEEP = 1000;
-export const DEFAULT_QUIET_KINDS = ["ping", "ack-request"];
+export const DEFAULT_QUIET_KINDS = ["ping", "ack-request", "auto:cancel"];
+
+/** Validates a quiet-kinds entry: `<kind>` or `auto:<kind>`. */
+export function checkQuietKind(entry: unknown): string {
+  if (typeof entry === "string" && entry.startsWith("auto:")) return `auto:${checkMessageKind(entry.slice(5))}`;
+  return checkMessageKind(entry);
+}
 
 function loadDedupe(path: string): Set<string> {
   let lines: string[] = [];
@@ -1816,7 +1824,9 @@ export async function runOrcaBridge(opts: OrcaBridgeOptions): Promise<{ handled:
   mkdirSync(dirname(dedupeFile), { recursive: true, mode: 0o700 });
   const delivered = loadDedupe(dedupeFile);
   const forwardDone = opts.forwardDone ?? true;
-  const quietKinds = new Set((opts.quietKinds ?? DEFAULT_QUIET_KINDS).map((kind) => checkMessageKind(kind)));
+  const quietEntries = (opts.quietKinds ?? DEFAULT_QUIET_KINDS).map((kind) => checkQuietKind(kind));
+  const quietKinds = new Set(quietEntries.filter((kind) => !kind.startsWith("auto:")));
+  const quietAutoKinds = new Set(quietEntries.map((kind) => kind.replace(/^auto:/, "")));
   const chatMode = opts.chat ?? "thread";
   const chats = chatMode === "thread"
     ? new ThreadChatMap(opts.chatMapFile ?? join(config.home, "cursors", `${config.peer}-orca-bridge.chats.json`))
@@ -1833,7 +1843,7 @@ export async function runOrcaBridge(opts: OrcaBridgeOptions): Promise<{ handled:
     if (typeof kind === "string") return quietKinds.has(kind) ? kind : undefined;
     const auto = frame.meta.auto;
     if (frame.parent !== null && (frame.op === "done" || frame.op === "send") &&
-        typeof auto === "string" && quietKinds.has(auto)) return auto;
+        typeof auto === "string" && quietAutoKinds.has(auto)) return auto;
     return undefined;
   }
 
@@ -1900,13 +1910,27 @@ export async function runOrcaBridge(opts: OrcaBridgeOptions): Promise<{ handled:
 // with the operator's template, filled only with values this process produces itself. It never
 // reads, interprets, or copies a frame's body, refs, or any other field the sender controls into a
 // reply. Everything that does not match is printed unchanged and left unacknowledged.
+//
+// A `cancel-parent` rule lets a sender withdraw its own request that this peer has not handled yet:
+// the target is judged only by structured fields of frames in the same replay (`id`, `parent`,
+// `thread`, `from`, `to`, `op`, `meta.kind`) plus this process's own records.
 
-export const AUTO_TEMPLATE_VARS = ["now_utc", "frame_seq", "frame_id", "last_ack", "host", "peer"] as const;
+export const AUTO_TEMPLATE_VARS = ["now_utc", "frame_seq", "frame_id", "last_ack", "host", "peer", "parent_id"] as const;
 export type AutoTemplateVar = (typeof AUTO_TEMPLATE_VARS)[number];
+/** Placeholders only a `cancel-parent` rule may use: the validated ID of the withdrawn frame. */
+const AUTO_CANCEL_ONLY_VARS: readonly AutoTemplateVar[] = ["parent_id"];
+export const AUTO_ACTIONS = ["reply", "cancel-parent"] as const;
+export type AutoAction = (typeof AUTO_ACTIONS)[number];
 
 export interface AutoRule {
   /** The `meta.kind` this rule answers. */
   kind: string;
+  /**
+   * `reply` (default): answer the frame with the template. `cancel-parent`: withdraw the frame named
+   * by `parent` if the same sender sent it to this peer in the same thread and it is still pending,
+   * then answer with the template; otherwise leave the frame for the agent.
+   */
+  action: AutoAction;
   /** Reply template; `{name}` placeholders come from `AUTO_TEMPLATE_VARS` only. */
   reply: string;
   /** Frame ops this rule answers (default both). A `send` gets a `done`; an `ask` gets a `send`. */
@@ -1941,19 +1965,25 @@ function peerList(value: unknown, where: string): string[] {
   return [...new Set(value as string[])];
 }
 
-/** Throws unless every `{...}` in the template is a known variable and no other brace appears. */
-export function checkAutoTemplate(template: string): void {
+/**
+ * Throws unless every `{...}` in the template is a known variable and no other brace appears.
+ * `{parent_id}` is allowed only for the `cancel-parent` action.
+ */
+export function checkAutoTemplate(template: string, action: AutoAction = "reply"): void {
+  const allowed = AUTO_TEMPLATE_VARS.filter((v) => action === "cancel-parent" || !AUTO_CANCEL_ONLY_VARS.includes(v));
   const rest = template.replace(/\{([a-z_]+)\}/g, (match, name: string) => {
-    if (!(AUTO_TEMPLATE_VARS as readonly string[]).includes(name)) {
-      throw new Error(`Unknown template variable {${name}} (allowed: ${AUTO_TEMPLATE_VARS.map((v) => `{${v}}`).join(" ")})`);
+    if (!(allowed as readonly string[]).includes(name)) {
+      const hint = (AUTO_TEMPLATE_VARS as readonly string[]).includes(name) ? ` for action "${action}"` : "";
+      throw new Error(`Unknown template variable {${name}}${hint} (allowed: ${allowed.map((v) => `{${v}}`).join(" ")})`);
     }
     return "";
   });
   if (/[{}]/.test(rest)) throw new Error("A reply template may contain braces only as {variable}");
 }
 
-export function renderAutoTemplate(template: string, vars: Record<AutoTemplateVar, string>): string {
-  checkAutoTemplate(template);
+export function renderAutoTemplate(template: string, vars: Record<AutoTemplateVar, string>,
+  action: AutoAction = "reply"): string {
+  checkAutoTemplate(template, action);
   return template.replace(/\{([a-z_]+)\}/g, (_match, name: AutoTemplateVar) => vars[name]);
 }
 
@@ -1975,14 +2005,18 @@ export function parseAutoRules(text: string, self?: string): AutoRules {
     const where = `rules[${index}]`;
     if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error(`${where} must be an object`);
     const rule = item as Record<string, unknown>;
-    checkKeys(rule, ["kind", "reply", "ops", "from"], where);
+    checkKeys(rule, ["kind", "action", "reply", "ops", "from"], where);
     const kind = checkMessageKind(rule.kind);
+    if (rule.action !== undefined && !(AUTO_ACTIONS as readonly unknown[]).includes(rule.action)) {
+      throw new Error(`${where}: "action" must be ${AUTO_ACTIONS.map((a) => `"${a}"`).join(" or ")}`);
+    }
+    const action = (rule.action ?? "reply") as AutoAction;
     if (seen.has(kind)) throw new Error(`${where}: duplicate kind "${kind}"`);
     seen.add(kind);
     if (typeof rule.reply !== "string" || !rule.reply.trim() || rule.reply.length > AUTO_MAX_TEMPLATE) {
       throw new Error(`${where}: "reply" must be a non-empty string of at most ${AUTO_MAX_TEMPLATE} characters`);
     }
-    try { checkAutoTemplate(rule.reply); } catch (error) { throw new Error(`${where}: ${(error as Error).message}`); }
+    try { checkAutoTemplate(rule.reply, action); } catch (error) { throw new Error(`${where}: ${(error as Error).message}`); }
     let ops: ("send" | "ask")[] = ["send", "ask"];
     if (rule.ops !== undefined) {
       if (!Array.isArray(rule.ops) || rule.ops.length === 0 ||
@@ -1993,7 +2027,7 @@ export function parseAutoRules(text: string, self?: string): AutoRules {
     }
     const from = rule.from === undefined ? allowFrom : peerList(rule.from, `${where}.from`);
     if (self && from.includes(self)) throw new Error(`${where}: a peer cannot auto-reply to itself ("${self}")`);
-    return { kind, reply: rule.reply, ops, from };
+    return { kind, action, reply: rule.reply, ops, from };
   });
   return { rules, autoAckDone: doc.autoAckDone === true };
 }
@@ -2028,12 +2062,105 @@ export function matchAutoRule(rules: AutoRules, frame: Frame, peer: string): Aut
     rule.from.includes(frame.from));
 }
 
+/** A frame this peer withdrew because its sender cancelled it. Kept by target frame ID. */
+export interface AutoCancelRecord {
+  thread: string;
+  /** Sender of the withdrawn frame (and of the cancel). */
+  from: string;
+  /** ID of the cancel frame that withdrew it. */
+  by: string;
+}
+
+/** Withdrawn frame IDs, `{version: 1, cancelled: {<id>: record}}`, replaced atomically (0600). */
+export class AutoCancelStore {
+  private readonly records = new Map<string, AutoCancelRecord>();
+  private readonly path: string;
+
+  public constructor(path: string) {
+    this.path = path;
+    let text: string;
+    try { text = readFileSync(path, "utf8"); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    let data: unknown;
+    try { data = JSON.parse(text); } catch { throw new Error(`${path} is not valid JSON; fix or remove it`); }
+    const cancelled = (data as { cancelled?: unknown })?.cancelled;
+    if (!cancelled || typeof cancelled !== "object" || Array.isArray(cancelled)) {
+      throw new Error(`${path} has no "cancelled" map`);
+    }
+    for (const [id, raw] of Object.entries(cancelled)) {
+      const rec = raw as Partial<AutoCancelRecord> | null;
+      if (AUTO_FRAME_ID_RE.test(id) && rec && typeof rec.thread === "string" && typeof rec.from === "string" &&
+          typeof rec.by === "string") {
+        this.records.set(id, { thread: rec.thread, from: rec.from, by: rec.by });
+      }
+    }
+  }
+
+  public get(id: string): AutoCancelRecord | undefined { return this.records.get(id); }
+
+  /** True if this frame (same ID, thread, and sender) was withdrawn. */
+  public covers(frame: Frame): boolean {
+    const rec = this.records.get(frame.id);
+    return rec !== undefined && rec.thread === frame.thread && rec.from === frame.from;
+  }
+
+  public set(id: string, record: AutoCancelRecord): void { this.records.set(id, record); this.save(); }
+
+  public delete(id: string): void { if (this.records.delete(id)) this.save(); }
+
+  private save(): void {
+    while (this.records.size > DEDUPE_KEEP) this.records.delete(this.records.keys().next().value as string);
+    mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
+    const tmp = `${this.path}.tmp-${process.pid}`;
+    writeFileSync(tmp, `${JSON.stringify({ version: 1, cancelled: Object.fromEntries(this.records) }, null, 2)}\n`,
+      { mode: 0o600, flush: true });
+    renameSync(tmp, this.path);
+  }
+}
+
+export type AutoCancelDecision =
+  | { ok: true; target: string; /** Already withdrawn by an earlier cancel (idempotent). */ already: boolean }
+  | { ok: false; reason: string };
+
+/**
+ * Whether cancel frame `cancel` may withdraw its `parent`. `pending` holds this run's replay by ID:
+ * a frame for this peer that is neither acknowledged nor completed. The reason never contains
+ * sender-controlled text other than peer IDs.
+ */
+export function evaluateAutoCancel(cancel: Frame, peer: string, pending: ReadonlyMap<string, Frame>,
+  state: { replied: ReadonlySet<string>; cancelled: AutoCancelStore; cancelKinds: ReadonlySet<string> }): AutoCancelDecision {
+  const id = cancel.parent;
+  if (id === null) return { ok: false, reason: "it has no parent" };
+  if (!AUTO_FRAME_ID_RE.test(id)) return { ok: false, reason: "its parent ID is outside [a-zA-Z0-9._-]{1,128}" };
+  if (id === cancel.id) return { ok: false, reason: "it names itself" };
+  const rec = state.cancelled.get(id);
+  if (rec) {
+    if (rec.thread !== cancel.thread) return { ok: false, reason: "the target is in another thread" };
+    if (rec.from !== cancel.from) return { ok: false, reason: `the target was sent by ${rec.from}, not ${cancel.from}` };
+    return { ok: true, target: id, already: true };
+  }
+  const target = pending.get(id);
+  if (!target) return { ok: false, reason: "the target is not a pending frame for this peer (unknown, acknowledged, or completed)" };
+  if (target.thread !== cancel.thread) return { ok: false, reason: "the target is in another thread" };
+  if (target.to !== peer) return { ok: false, reason: `the target is addressed to ${target.to}` };
+  if (target.op !== "send" && target.op !== "ask") return { ok: false, reason: `the target is a ${target.op}, not a request` };
+  if (target.from !== cancel.from) return { ok: false, reason: `the target was sent by ${target.from}, not ${cancel.from}` };
+  if (state.replied.has(id)) return { ok: false, reason: "the target was already answered" };
+  const kind = target.meta.kind;
+  if (typeof kind === "string" && state.cancelKinds.has(kind)) return { ok: false, reason: "the target is itself a cancel" };
+  return { ok: true, target: id, already: false };
+}
+
 export interface AutoOptions {
   config: PeerConfig;
   rules: AutoRules;
   cursorFile?: string;
   /** IDs of frames already answered, so a replay does not resubmit (the bus would dedupe anyway). */
   repliedFile?: string;
+  /** Frames withdrawn by `cancel-parent` rules (default `cursors/<peer>-auto.cancelled.json`). */
+  cancelledFile?: string;
   log?: (message: string) => void;
   connectWaitMs?: number;
   timeoutMs?: number;
@@ -2045,77 +2172,125 @@ export interface AutoOptions {
 export interface AutoResult {
   /** Frames left for the agent and operator, in order, unacknowledged (except `done` with autoAckDone). */
   unhandled: Frame[];
+  /** Frames answered by a rule in this run (including cancel frames). */
   replied: number;
+  /** Frames newly withdrawn by their sender in this run. */
+  cancelled: number;
   /** The checkpoint after this run (`null` if nothing was ever acknowledged). */
   cursor: string | null;
 }
 
 /**
- * One pass over this peer's replay: answers frames that match a rule, then checkpoints the leading run
- * of handled frames. The cursor never moves past a frame that was left for the agent, so `ack <seq>`
- * after handling the printed frames is still the agent's job.
+ * One pass over this peer's replay: first applies every cancel in the batch, then answers frames
+ * that match a rule, then checkpoints the leading run of handled frames (withdrawn frames count as
+ * handled). The cursor never moves past a frame that was left for the agent, so `ack <seq>` after
+ * handling the printed frames is still the agent's job.
  */
 export async function runAuto(opts: AutoOptions): Promise<AutoResult> {
   const { config, rules } = opts;
   const log = opts.log ?? (() => {});
   const cursorFile = opts.cursorFile ?? defaultCursorFile(config);
   const repliedFile = opts.repliedFile ?? join(config.home, "cursors", `${config.peer}-auto.replied`);
+  const cancelledFile = opts.cancelledFile ?? join(config.home, "cursors", `${config.peer}-auto.cancelled.json`);
   mkdirSync(dirname(repliedFile), { recursive: true, mode: 0o700 });
   const replied = loadDedupe(repliedFile);
+  const cancelled = new AutoCancelStore(cancelledFile);
+  const cancelKinds = new Set(rules.rules.filter((rule) => rule.action === "cancel-parent").map((rule) => rule.kind));
   const host = opts.host ?? hostname();
   const now = opts.now ?? (() => new Date());
 
   const client = await connectWithRetry(config, readCursorFile(cursorFile), { waitMs: opts.connectWaitMs ?? 15_000, log });
   const unhandled: Frame[] = [];
   let count = 0;
+  let withdrawn = 0;
   try {
     const replay: Frame[] = [];
     client.onFrame((frame) => replay.push(frame));
     // Everything buffered by now is the replay; later live frames wait for the next run.
-    const backlog = replay.splice(0);
-    let leading = true;
+    const backlog: Frame[] = [];
+    for (const frame of replay.splice(0)) {
+      if (frame.op !== "sync") backlog.push(frame);
+      else if (frame.meta.error) log(`bus error: ${frame.body}`);
+    }
+    const pending = new Map(backlog.map((frame) => [frame.id, frame]));
+    const answeredNow = new Set<string>();
+
+    /** Submits the rule's reply to `frame`; true once the bus stored it. */
+    const answer = async (frame: Frame, rule: AutoRule, parentId?: string): Promise<boolean> => {
+      const body = renderAutoTemplate(rule.reply, {
+        now_utc: now().toISOString().replace(/\.\d{3}Z$/, "Z"),
+        frame_seq: frameCursor(frame),
+        frame_id: frame.id,
+        last_ack: readCursorFile(cursorFile) ?? "none",
+        host,
+        peer: config.peer,
+        parent_id: parentId ?? "none",
+      }, rule.action);
+      const key = `auto-${frame.id}`;
+      const reply = createFrame({
+        id: idempotentFrameId(config.peer, frame.thread, key),
+        from: config.peer, to: frame.from, op: frame.op === "send" ? "done" : "send",
+        thread: frame.thread, parent: frame.id, body,
+        meta: { idempotencyKey: key, auto: rule.kind },
+      });
+      const result = await client.submit(reply, opts.timeoutMs ?? 10_000);
+      if (result.status === "committed" || result.status === "held" || result.status === "escalated") {
+        replied.add(frame.id);
+        answeredNow.add(frame.id);
+        appendFileSync(repliedFile, `${frame.id}\n`, { mode: 0o600, flush: true });
+        count += 1;
+        log(`seq ${frameCursor(frame)} (${rule.kind}) from ${frame.from}: ${reply.op} ${result.status}`);
+        return true;
+      }
+      log(`seq ${frameCursor(frame)} (${rule.kind}): reply ${result.status}${
+        result.error ? ` (${result.error})` : ""}; left for the agent`);
+      return false;
+    };
+
+    // Pass 1: every cancel in the batch, so a target is withdrawn before the ordered pass reaches it
+    // (the target usually comes first). The record is written before the reply, so a crash in between
+    // never shows a withdrawn frame to the agent; a failed reply removes it again.
     for (const frame of backlog) {
-      if (frame.op === "sync") {
-        if (frame.meta.error) log(`bus error: ${frame.body}`);
+      const rule = matchAutoRule(rules, frame, config.peer);
+      if (!rule && frame.to === config.peer && typeof frame.meta.kind === "string" && cancelKinds.has(frame.meta.kind)) {
+        log(`seq ${frameCursor(frame)} (${frame.meta.kind}) from ${frame.from}: not cancelled, no rule allows this ${
+          frame.op} from this sender (or its ID is outside [a-zA-Z0-9._-]{1,128}); left for the agent`);
+      }
+      if (rule?.action !== "cancel-parent" || replied.has(frame.id)) continue;
+      const decision = evaluateAutoCancel(frame, config.peer, pending, { replied, cancelled, cancelKinds });
+      if (!decision.ok) {
+        log(`seq ${frameCursor(frame)} (${rule.kind}) from ${frame.from}: not cancelled, ${decision.reason}; left for the agent`);
         continue;
       }
+      const target = pending.get(decision.target);
+      if (!decision.already) cancelled.set(decision.target, { thread: frame.thread, from: frame.from, by: frame.id });
+      if (await answer(frame, rule, decision.target)) {
+        if (!decision.already) withdrawn += 1;
+        log(decision.already
+          ? `seq ${frameCursor(frame)} (${rule.kind}): its target was already withdrawn`
+          : `seq ${target ? frameCursor(target) : "?"} withdrawn by its sender ${frame.from} (seq ${frameCursor(frame)})`);
+      } else if (!decision.already) {
+        cancelled.delete(decision.target);
+      }
+    }
+
+    // Pass 2: in order.
+    let leading = true;
+    for (const frame of backlog) {
       let handled = false;
       if (frame.op === "done") {
         unhandled.push(frame);
         handled = rules.autoAckDone;
+      } else if (frame.to === config.peer && cancelled.covers(frame)) {
+        handled = true;
       } else {
         const rule = matchAutoRule(rules, frame, config.peer);
         if (rule && replied.has(frame.id)) {
           handled = true;
-          log(`seq ${frameCursor(frame)} (${rule.kind}) already answered`);
-        } else if (rule) {
-          const body = renderAutoTemplate(rule.reply, {
-            now_utc: now().toISOString().replace(/\.\d{3}Z$/, "Z"),
-            frame_seq: frameCursor(frame),
-            frame_id: frame.id,
-            last_ack: readCursorFile(cursorFile) ?? "none",
-            host,
-            peer: config.peer,
-          });
-          const key = `auto-${frame.id}`;
-          const reply = createFrame({
-            id: idempotentFrameId(config.peer, frame.thread, key),
-            from: config.peer, to: frame.from, op: frame.op === "send" ? "done" : "send",
-            thread: frame.thread, parent: frame.id, body,
-            meta: { idempotencyKey: key, auto: rule.kind },
-          });
-          const result = await client.submit(reply, opts.timeoutMs ?? 10_000);
-          if (result.status === "committed" || result.status === "held" || result.status === "escalated") {
-            replied.add(frame.id);
-            appendFileSync(repliedFile, `${frame.id}\n`, { mode: 0o600, flush: true });
-            handled = true;
-            count += 1;
-            log(`seq ${frameCursor(frame)} (${rule.kind}) from ${frame.from}: ${reply.op} ${result.status}`);
-          } else {
-            log(`seq ${frameCursor(frame)} (${rule.kind}): reply ${result.status}${
-              result.error ? ` (${result.error})` : ""}; left for the agent`);
-            unhandled.push(frame);
-          }
+          if (!answeredNow.has(frame.id)) log(`seq ${frameCursor(frame)} (${rule.kind}) already answered`);
+        } else if (rule && rule.action === "reply") {
+          handled = await answer(frame, rule);
+          if (!handled) unhandled.push(frame);
         } else {
           unhandled.push(frame);
         }
@@ -2126,7 +2301,7 @@ export async function runAuto(opts: AutoOptions): Promise<AutoResult> {
   } finally {
     client.close();
   }
-  return { unhandled, replied: count, cursor: readCursorFile(cursorFile) };
+  return { unhandled, replied: count, cancelled: withdrawn, cursor: readCursorFile(cursorFile) };
 }
 
 // ---- Loopback forwarder (remote peer side of the tunnel) ---------------------
@@ -2424,14 +2599,15 @@ async function cliAuto(args: string[]): Promise<number> {
   const { values } = parseCli(args, {
     ...PEER_OPTIONS,
     rules: { type: "string" }, "cursor-file": { type: "string" }, "replied-file": { type: "string" },
-    check: { type: "boolean" },
+    "cancelled-file": { type: "string" }, check: { type: "boolean" },
   });
   if (!values.rules) throw new Error("auto needs --rules <rules.json>");
   const peer = values.peer ?? process.env.BOTBUS_PEER;
   const rules = loadAutoRules(values.rules, peer);
   const log = stderrLog("botbus auto");
   if (values.check) {
-    log(`${rules.rules.length} rule(s) OK: ${rules.rules.map((rule) => rule.kind).join(", ") || "(none)"}`);
+    log(`${rules.rules.length} rule(s) OK: ${rules.rules.map((rule) =>
+      rule.action === "reply" ? rule.kind : `${rule.kind} (${rule.action})`).join(", ") || "(none)"}`);
     return 0;
   }
   const config = resolvePeerConfig(values);
@@ -2439,9 +2615,11 @@ async function cliAuto(args: string[]): Promise<number> {
     config, rules, log,
     cursorFile: values["cursor-file"] && resolve(values["cursor-file"]),
     repliedFile: values["replied-file"] && resolve(values["replied-file"]),
+    cancelledFile: values["cancelled-file"] && resolve(values["cancelled-file"]),
   });
   await writeStdout(result.unhandled.map(encodeFrameLine).join(""));
-  log(`${result.replied} auto-replied, ${result.unhandled.length} left for the agent; cursor ${result.cursor ?? "null"}`);
+  log(`${result.replied} auto-replied, ${result.cancelled} withdrawn, ${result.unhandled.length} left for the agent; cursor ${
+    result.cursor ?? "null"}`);
   return 0;
 }
 
@@ -2465,7 +2643,7 @@ async function cliOrcaBridge(args: string[]): Promise<number> {
   const chat = values.chat ?? env.BOTBUS_ORCA_CHAT ?? "thread";
   const quietText = values["quiet-kinds"] ?? env.BOTBUS_ORCA_QUIET_KINDS;
   const quietKinds = quietText === undefined ? DEFAULT_QUIET_KINDS
-    : quietText.split(",").map((kind) => kind.trim()).filter(Boolean).map((kind) => checkMessageKind(kind));
+    : quietText.split(",").map((kind) => kind.trim()).filter(Boolean).map((kind) => checkQuietKind(kind));
   const log = stderrLog("orca-bridge");
   log(`relaying ${config.peer} frames from ${config.endpoint} to bot:${bot} (chat: ${chat === "thread" ? "one per thread" : chat || "Home"}; ` +
     `quiet kinds: ${quietKinds.join(",") || "none"})`);
@@ -2682,7 +2860,7 @@ const USAGE = `Usage: node botbus.ts <command>
   send --to <peer> [--op send|ask|done] [--thread T] [--parent ID] (--body TEXT | --body-file PATH|-)
        [--kind K] [--risk high] [--idempotency-key K] [--coalesce K] [--ref URI]... [--meta JSON] [--id ID]
   pull [--once] [--no-advance] [--exec CMD] [--cursor-file PATH]
-  auto --rules rules.json [--check] [--cursor-file PATH] [--replied-file PATH]
+  auto --rules rules.json [--check] [--cursor-file PATH] [--replied-file PATH] [--cancelled-file PATH]
   ack <seq> [--cursor-file PATH]
   orca-bridge --bot <name> [--chat thread|new|<id>] [--quiet-kinds a,b] [--orca-from HANDLE] [--orca-bin PATH]
               [--no-done] [--once] [--chat-map-file PATH]

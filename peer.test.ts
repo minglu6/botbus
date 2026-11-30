@@ -7,8 +7,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
-  BotBusClient, BotBusKernel, advanceCursorFile, consumeFrames, createFrame, formatOrcaDelivery,
-  frameCursor, orcaCliDeliver, OrcaChatGoneError, peerSend, readCursorFile, runOrcaBridge, startForwarder,
+  BotBusClient, BotBusKernel, DEFAULT_QUIET_KINDS, advanceCursorFile, checkQuietKind, consumeFrames, createFrame,
+  formatOrcaDelivery, frameCursor, orcaCliDeliver, OrcaChatGoneError, peerSend, readCursorFile, runOrcaBridge,
+  startForwarder,
   type Frame, type OrcaDeliverTarget, type OrcaDelivery, type PeerConfig,
 } from "./botbus.ts";
 
@@ -406,6 +407,38 @@ test("orca-bridge logs and checkpoints quiet kinds (and replies to them) without
   assert.match(quiet[0], /^quiet done \S+ from muse \[ops\] \(kind ping, seq 2\): not delivered$/);
   assert.match(quiet[1], /^quiet send \S+ from muse \[ops\] \(kind ack-request, seq 3\): not delivered$/);
   assert.equal(notes.some((m) => m.includes("SECRET-BODY")), false, "the log never carries a body");
+});
+
+test("orca-bridge silences automatic cancel replies by default but still delivers cancel requests", async (t) => {
+  const f = await fixture(t);
+  const task = createFrame({ from: "orca", to: "muse", op: "send", thread: "c", body: "task" });
+  const cancel = createFrame({ from: "orca", to: "muse", op: "send", thread: "c", parent: task.id, body: "x",
+    meta: { kind: "cancel" } });
+  await f.bus.ingest(task);
+  await f.bus.ingest(cancel);
+  await f.bus.ingest(createFrame({ from: "muse", to: "orca", op: "done", thread: "c", parent: cancel.id,
+    body: `cancelled ${task.id} SECRET-BODY`, meta: { auto: "cancel", idempotencyKey: `auto-${cancel.id}` } }));
+  const ownTask = createFrame({ from: "muse", to: "orca", op: "send", thread: "c", body: "muse task" });
+  await f.bus.ingest(ownTask);
+  const withdraw = createFrame({ from: "muse", to: "orca", op: "send", thread: "c", parent: ownTask.id, body: "withdraw",
+    meta: { kind: "cancel" } });
+  await f.bus.ingest(withdraw);
+
+  const orca = delivered();
+  const notes: string[] = [];
+  await runOrcaBridge({
+    config: f.config("orca"), deliver: orca.deliver, cursorFile: join(f.baseDir, "cursors", "qc.cursor"),
+    dedupeFile: join(f.baseDir, "cursors", "qc.delivered"), chatMapFile: join(f.baseDir, "cursors", "qc.chats.json"),
+    once: true, log: (m) => notes.push(m),
+  });
+  assert.deepEqual(orca.calls.map((d) => d.frame.id), [ownTask.id, withdraw.id], "a cancel request to orca is delivered");
+  assert.deepEqual(notes.filter((m) => m.startsWith("quiet ")).map((m) => m.replace(/ \S+ from/, " ID from")),
+    ["quiet done ID from muse [c] (kind cancel, seq 3): not delivered"]);
+  assert.equal(notes.some((m) => m.includes("SECRET-BODY")), false);
+  assert.deepEqual(DEFAULT_QUIET_KINDS, ["ping", "ack-request", "auto:cancel"]);
+  assert.equal(checkQuietKind("auto:cancel"), "auto:cancel");
+  assert.throws(() => checkQuietKind("auto:Bad Kind"), /\[a-z0-9._-\]/);
+  assert.throws(() => checkQuietKind("auto:"), /\[a-z0-9._-\]/);
 });
 
 test("orca-bridge CLI accepts an empty --quiet-kinds override", posixOnly, async (t) => {
