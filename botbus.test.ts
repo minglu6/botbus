@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -234,7 +236,7 @@ test("only the assigned bot can mark a task completed", async (t) => {
 test("a second kernel cannot write the same directory", async (t) => {
   const f = fixture(t);
   const bus = await f.start();
-  await assert.rejects(f.start(), { code: "EEXIST" });
+  await assert.rejects(f.start(), /Another botbus writer \(pid \d+\) holds/);
   await bus.ingest(send());
   assert.equal(bus.dag.latestCursor(), "1");
   await bus.close();
@@ -255,4 +257,92 @@ test("legacy files get a stable cursor prefix without rewriting their contents",
   bus = await f.start();
   assert.equal(readFileSync(path, "utf8"), before);
   assert.deepEqual(bus.dag.framesAfter("1").map((frame) => [frame.id, frameCursor(frame)]), [[newFrame.id, "2"]]);
+});
+
+const posixOnly = { skip: process.platform === "win32" ? "Unix sockets and kill -9" : false };
+
+/** A process ID that existed and has exited (its socket, if any, left behind as after kill -9). */
+function killedWriter(dir: string, socketPath?: string): Promise<number> {
+  return new Promise((res, rej) => {
+    const code = socketPath
+      ? `require("net").createServer().listen(${JSON.stringify(socketPath)}, () => console.log("up"))`
+      : `console.log("up")`;
+    const child = spawn(process.execPath, ["-e", code], { cwd: dir, stdio: ["ignore", "pipe", "inherit"] });
+    child.stdout.once("data", () => child.kill("SIGKILL"));
+    child.once("error", rej);
+    child.once("exit", () => res(child.pid!));
+  });
+}
+
+function lockKernel(f: ReturnType<typeof fixture>, notes: string[]): BotBusKernel {
+  return new BotBusKernel({ baseDir: f.baseDir, peerTokens: f.peerTokens, log: (m) => notes.push(m) });
+}
+
+test("serve clears a writer.lock and Unix socket left by a killed writer", posixOnly, async (t) => {
+  const f = fixture(t);
+  const sock = join(f.baseDir, "bus.sock");
+  const pid = await killedWriter(f.baseDir, sock);
+  writeFileSync(join(f.baseDir, "writer.lock"), `${pid}\n`);
+  assert.equal(lstatSync(sock).isSocket(), true, "kill -9 leaves the socket file behind");
+  const notes: string[] = [];
+  const bus = lockKernel(f, notes);
+  t.after(() => bus.close());
+  const rival = lockKernel(f, []);
+  t.after(() => rival.close());
+  const [winner, loser] = await Promise.allSettled([bus.start(), rival.start()]);
+  assert.equal(winner.status, "fulfilled");
+  assert.equal(loser.status, "rejected");
+  assert.equal(notes.length, 2);
+  assert.match(notes[0], /removed stale socket .*bus\.sock/);
+  assert.match(notes[1], new RegExp(`removed stale .*writer\\.lock left by pid ${pid}`));
+  assert.equal(readFileSync(join(f.baseDir, "writer.lock"), "utf8"), `${process.pid}\n`);
+  assert.equal(existsSync(join(f.baseDir, "writer.lock.break")), false);
+  const client = await f.connect(bus, "muse");
+  await bus.ingest(send());
+  await watch(client, () => true);
+  await bus.close();
+  assert.equal(existsSync(join(f.baseDir, "writer.lock")), false);
+});
+
+test("serve refuses a lock held by a live process, including one it may not signal", async (t) => {
+  const f = fixture(t);
+  const lock = join(f.baseDir, "writer.lock");
+  mkdirSync(f.baseDir, { recursive: true });
+  // Our own PID is alive; PID 1 is alive and, unless we are root, answers EPERM.
+  for (const pid of process.platform === "win32" ? [process.pid] : [process.pid, 1]) {
+    writeFileSync(lock, `${pid}\n`);
+    await assert.rejects(lockKernel(f, []).start(), new RegExp(`Another botbus writer \\(pid ${pid}\\) holds`));
+    assert.equal(readFileSync(lock, "utf8"), `${pid}\n`, "a live lock is left alone");
+  }
+});
+
+test("serve refuses a lock it cannot read as a PID instead of guessing", async (t) => {
+  const f = fixture(t);
+  mkdirSync(f.baseDir, { recursive: true });
+  for (const content of ["", "garbage\n", "12 34\n", "-5\n", "4294967295\n"]) {
+    writeFileSync(join(f.baseDir, "writer.lock"), content);
+    await assert.rejects(lockKernel(f, []).start(), /does not hold a process ID/);
+    assert.equal(readFileSync(join(f.baseDir, "writer.lock"), "utf8"), content);
+  }
+});
+
+test("only one starter may clear a stale lock; a live listener on the socket is never unlinked", posixOnly, async (t) => {
+  const f = fixture(t);
+  const lock = join(f.baseDir, "writer.lock");
+  const pid = await killedWriter(f.baseDir);
+  writeFileSync(lock, `${pid}\n`);
+  // Another starter holds the break lock: refuse rather than race it.
+  writeFileSync(`${lock}.break`, "1\n");
+  await assert.rejects(lockKernel(f, []).start(), /is clearing a stale lock/);
+  assert.equal(readFileSync(lock, "utf8"), `${pid}\n`);
+  rmSync(`${lock}.break`);
+
+  // A process still listens on bus.sock without holding the lock: leave it and fail.
+  const sock = join(f.baseDir, "bus.sock");
+  const other = createServer();
+  await new Promise<void>((res) => other.listen(sock, res));
+  t.after(() => new Promise<void>((res) => other.close(() => res())));
+  await assert.rejects(lockKernel(f, []).start(), /still accepting connections/);
+  assert.equal(lstatSync(sock).isSocket(), true);
+  assert.equal(readFileSync(lock, "utf8"), `${pid}\n`, "keep the stale lock so startup can retry recovery");
 });
