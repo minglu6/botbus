@@ -194,6 +194,8 @@ export class DagStore {
   private readonly byId = new Map<string, Frame>();
   private readonly keys = new Map<string, Set<string>>();
   private readonly ordered: Frame[] = [];
+  /** Withdrawn frame ID -> the recipient's `done` that withdrew it (see `checkWithdrawal`). */
+  private readonly withdrawals = new Map<string, Frame>();
   private writeFailure?: Error;
 
   constructor(baseDir: string) {
@@ -240,6 +242,11 @@ export class DagStore {
     list.push(frame);
     this.byId.set(frame.id, frame);
     this.ordered.push(frame);
+    const withdrawn = frame.op === "done" && typeof frame.meta.withdraws === "string"
+      ? this.byId.get(frame.meta.withdraws) : undefined;
+    if (withdrawn && withdrawn.thread === frame.thread && withdrawn.to === frame.from && !this.withdrawals.has(withdrawn.id)) {
+      this.withdrawals.set(withdrawn.id, frame);
+    }
     const key = idempotencyKey(frame);
     if (key !== undefined) {
       let keys = this.keys.get(frame.thread);
@@ -299,6 +306,11 @@ export class DagStore {
     return chain;
   }
 
+  /** The recipient's committed `done` that withdrew this frame at its sender's request, if any. */
+  public withdrawalOf(frameId: string): Frame | undefined {
+    return this.withdrawals.get(frameId);
+  }
+
   /** Direct children whose `parent === frameId`. */
   public childrenOf(thread: string, frameId: string): Frame[] {
     return this.readThread(thread).filter((f) => f.parent === frameId);
@@ -334,7 +346,46 @@ export class DagStore {
 // =============================================================================
 
 export type DagView = Pick<DagStore,
-  "readThread" | "getFrame" | "ancestors" | "childrenOf" | "deriveStatus" | "framesAfter" | "latestCursor">;
+  "readThread" | "getFrame" | "ancestors" | "childrenOf" | "deriveStatus" | "framesAfter" | "latestCursor" |
+  "withdrawalOf">;
+
+// ---- Withdrawals (sender-requested cancels) ----------------------------------
+//
+// A sender asks the recipient to drop its own pending request T with a `send` of `meta.kind:
+// "cancel"` whose parent is T (frame C). If the recipient agrees, it completes C with a `done`
+// carrying `meta.withdraws: T.id`. The bus checks that claim serially with all other writes, keeps
+// it in the log, and never replays a withdrawn frame again, so the log alone is the record.
+
+export const CANCEL_KIND = "cancel";
+
+/**
+ * Throws unless a frame that carries `meta.withdraws` (or `meta.withdrawExisting`) is a valid
+ * withdrawal by `frame.from`. With `withdrawExisting: true` it only confirms an earlier withdrawal.
+ */
+export function checkWithdrawal(dag: DagView, frame: Frame): void {
+  const { withdraws, withdrawExisting } = frame.meta;
+  if (withdraws === undefined && withdrawExisting === undefined) return;
+  if (typeof withdraws !== "string" || (withdrawExisting !== undefined && withdrawExisting !== true)) {
+    throw new Error("meta.withdraws must be a frame ID and meta.withdrawExisting must be true if set");
+  }
+  if (frame.op !== "done") throw new Error("Only a done can withdraw a frame");
+  const cancel = frame.parent === null ? undefined : dag.getFrame(frame.parent);
+  if (!cancel || cancel.op !== "send" || cancel.meta.kind !== CANCEL_KIND || cancel.parent !== withdraws ||
+      cancel.thread !== frame.thread || cancel.to !== frame.from || cancel.from !== frame.to) {
+    throw new Error("A withdrawal must complete a cancel whose parent is the withdrawn frame");
+  }
+  const target = dag.getFrame(withdraws);
+  if (!target || target.thread !== frame.thread || target.to !== frame.from || target.from !== cancel.from) {
+    throw new Error("Only a request from the cancel's sender to this peer in this thread can be withdrawn");
+  }
+  if (target.op !== "send" && target.op !== "ask") throw new Error("Only a send or ask can be withdrawn");
+  if (target.meta.kind === CANCEL_KIND) throw new Error("A cancel cannot be withdrawn");
+  if (dag.withdrawalOf(target.id)) return;
+  if (withdrawExisting === true) throw new Error("The target was not withdrawn earlier");
+  if (dag.childrenOf(target.thread, target.id).some((reply) => reply.from === frame.from)) {
+    throw new Error("The target was already answered");
+  }
+}
 
 export interface BusContext {
   readonly dag: DagView;
@@ -953,6 +1004,7 @@ export class BotBusKernel {
               parent.to !== peerId || parent.from !== frame.to)) {
             throw new Error("Only the assigned peer can complete a task for its sender");
           }
+          checkWithdrawal(this.dag, frame);
           await this.route(frame);
         } catch (err) {
           if (socket.destroyed) return;
@@ -995,7 +1047,8 @@ export class BotBusKernel {
     const cursor = syncFrame.meta.cursor ?? null;
     if (cursor !== null && typeof cursor !== "string") throw new Error("Invalid cursor");
     const watermark = this.dag.latestCursor();
-    let backlog = this.dag.framesAfter(cursor, syncFrame.from);
+    // A withdrawn frame never replays: its sender asked for it to be dropped and the peer agreed.
+    let backlog = this.dag.framesAfter(cursor, syncFrame.from).filter((frame) => !this.dag.withdrawalOf(frame.id));
     for (const ext of this.extensions) {
       if (ext.onSync) {
         const selected = await ext.onSync(syncFrame.from, cursor, [...backlog], {
@@ -1774,8 +1827,9 @@ export interface OrcaBridgeOptions {
   /**
    * `meta.kind`s that are only logged and checkpointed, never delivered (default `ping`,
    * `ack-request`, `auto:cancel`): a frame of that kind, or an automatic reply with that `meta.auto`
-   * and no explicit kind. `auto:<kind>` silences only the automatic replies, so a request of that
-   * kind is still delivered. Pass `[]` to deliver everything.
+   * and no explicit kind. `auto:cancel` silences only `done` replies that the bus verified as
+   * withdrawals (`meta.withdraws`), so a cancel request itself is still delivered. Pass `[]` to
+   * deliver everything.
    */
   quietKinds?: string[];
   /**
@@ -1796,9 +1850,14 @@ export interface OrcaBridgeOptions {
 const DEDUPE_KEEP = 1000;
 export const DEFAULT_QUIET_KINDS = ["ping", "ack-request", "auto:cancel"];
 
-/** Validates a quiet-kinds entry: `<kind>` or `auto:<kind>`. */
+/** Validates a quiet-kinds entry: `<kind>`, or `auto:cancel` (the only reply the bus verifies). */
 export function checkQuietKind(entry: unknown): string {
-  if (typeof entry === "string" && entry.startsWith("auto:")) return `auto:${checkMessageKind(entry.slice(5))}`;
+  if (typeof entry === "string" && entry.startsWith("auto:")) {
+    if (entry !== `auto:${CANCEL_KIND}`) {
+      throw new Error(`Only "auto:${CANCEL_KIND}" is supported: the bus verifies withdrawals, not other automatic replies`);
+    }
+    return entry;
+  }
   return checkMessageKind(entry);
 }
 
@@ -1826,7 +1885,7 @@ export async function runOrcaBridge(opts: OrcaBridgeOptions): Promise<{ handled:
   const forwardDone = opts.forwardDone ?? true;
   const quietEntries = (opts.quietKinds ?? DEFAULT_QUIET_KINDS).map((kind) => checkQuietKind(kind));
   const quietKinds = new Set(quietEntries.filter((kind) => !kind.startsWith("auto:")));
-  const quietAutoKinds = new Set(quietEntries.map((kind) => kind.replace(/^auto:/, "")));
+  const quietWithdrawals = quietEntries.includes(`auto:${CANCEL_KIND}`);
   const chatMode = opts.chat ?? "thread";
   const chats = chatMode === "thread"
     ? new ThreadChatMap(opts.chatMapFile ?? join(config.home, "cursors", `${config.peer}-orca-bridge.chats.json`))
@@ -1843,7 +1902,11 @@ export async function runOrcaBridge(opts: OrcaBridgeOptions): Promise<{ handled:
     if (typeof kind === "string") return quietKinds.has(kind) ? kind : undefined;
     const auto = frame.meta.auto;
     if (frame.parent !== null && (frame.op === "done" || frame.op === "send") &&
-        typeof auto === "string" && quietAutoKinds.has(auto)) return auto;
+        typeof auto === "string" && quietKinds.has(auto)) return auto;
+    // `meta.withdraws` on a stored frame was checked by the bus (`checkWithdrawal`): this is the
+    // recipient's done for a kind=cancel send that this peer wrote.
+    if (quietWithdrawals && frame.op === "done" && frame.parent !== null && auto === CANCEL_KIND &&
+        typeof frame.meta.withdraws === "string") return CANCEL_KIND;
     return undefined;
   }
 
@@ -2017,13 +2080,19 @@ export function parseAutoRules(text: string, self?: string): AutoRules {
       throw new Error(`${where}: "reply" must be a non-empty string of at most ${AUTO_MAX_TEMPLATE} characters`);
     }
     try { checkAutoTemplate(rule.reply, action); } catch (error) { throw new Error(`${where}: ${(error as Error).message}`); }
-    let ops: ("send" | "ask")[] = ["send", "ask"];
+    if ((action === "cancel-parent") !== (kind === CANCEL_KIND)) {
+      throw new Error(`${where}: kind "${CANCEL_KIND}" and action "cancel-parent" go together (the cancel protocol is fixed)`);
+    }
+    let ops: ("send" | "ask")[] = action === "cancel-parent" ? ["send"] : ["send", "ask"];
     if (rule.ops !== undefined) {
       if (!Array.isArray(rule.ops) || rule.ops.length === 0 ||
           rule.ops.some((op) => op !== "send" && op !== "ask")) {
         throw new Error(`${where}: "ops" must be a non-empty array of "send" and/or "ask"`);
       }
       ops = [...new Set(rule.ops as ("send" | "ask")[])];
+      if (action === "cancel-parent" && ops.join() !== "send") {
+        throw new Error(`${where}: a cancel-parent rule answers only "send" (its reply is a done)`);
+      }
     }
     const from = rule.from === undefined ? allowFrom : peerList(rule.from, `${where}.from`);
     if (self && from.includes(self)) throw new Error(`${where}: a peer cannot auto-reply to itself ("${self}")`);
@@ -2062,95 +2131,68 @@ export function matchAutoRule(rules: AutoRules, frame: Frame, peer: string): Aut
     rule.from.includes(frame.from));
 }
 
-/** A frame this peer withdrew because its sender cancelled it. Kept by target frame ID. */
-export interface AutoCancelRecord {
-  thread: string;
-  /** Sender of the withdrawn frame (and of the cancel). */
-  from: string;
-  /** ID of the cancel frame that withdrew it. */
-  by: string;
-}
-
-/** Withdrawn frame IDs, `{version: 1, cancelled: {<id>: record}}`, replaced atomically (0600). */
-export class AutoCancelStore {
-  private readonly records = new Map<string, AutoCancelRecord>();
-  private readonly path: string;
-
-  public constructor(path: string) {
-    this.path = path;
-    let text: string;
-    try { text = readFileSync(path, "utf8"); } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-      throw error;
-    }
-    let data: unknown;
-    try { data = JSON.parse(text); } catch { throw new Error(`${path} is not valid JSON; fix or remove it`); }
-    const cancelled = (data as { cancelled?: unknown })?.cancelled;
-    if (!cancelled || typeof cancelled !== "object" || Array.isArray(cancelled)) {
-      throw new Error(`${path} has no "cancelled" map`);
-    }
-    for (const [id, raw] of Object.entries(cancelled)) {
-      const rec = raw as Partial<AutoCancelRecord> | null;
-      if (AUTO_FRAME_ID_RE.test(id) && rec && typeof rec.thread === "string" && typeof rec.from === "string" &&
-          typeof rec.by === "string") {
-        this.records.set(id, { thread: rec.thread, from: rec.from, by: rec.by });
-      }
-    }
-  }
-
-  public get(id: string): AutoCancelRecord | undefined { return this.records.get(id); }
-
-  /** True if this frame (same ID, thread, and sender) was withdrawn. */
-  public covers(frame: Frame): boolean {
-    const rec = this.records.get(frame.id);
-    return rec !== undefined && rec.thread === frame.thread && rec.from === frame.from;
-  }
-
-  public set(id: string, record: AutoCancelRecord): void { this.records.set(id, record); this.save(); }
-
-  public delete(id: string): void { if (this.records.delete(id)) this.save(); }
-
-  private save(): void {
-    while (this.records.size > DEDUPE_KEEP) this.records.delete(this.records.keys().next().value as string);
-    mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
-    const tmp = `${this.path}.tmp-${process.pid}`;
-    writeFileSync(tmp, `${JSON.stringify({ version: 1, cancelled: Object.fromEntries(this.records) }, null, 2)}\n`,
-      { mode: 0o600, flush: true });
-    renameSync(tmp, this.path);
-  }
-}
-
 export type AutoCancelDecision =
-  | { ok: true; target: string; /** Already withdrawn by an earlier cancel (idempotent). */ already: boolean }
+  | {
+    ok: true; target: string;
+    /** The target is not in this replay: only confirm an earlier withdrawal (the bus checks). */
+    existing: boolean;
+  }
   | { ok: false; reason: string };
 
 /**
- * Whether cancel frame `cancel` may withdraw its `parent`. `pending` holds this run's replay by ID:
- * a frame for this peer that is neither acknowledged nor completed. The reason never contains
- * sender-controlled text other than peer IDs.
+ * Local pre-check of a cancel frame. `pending` holds this run's replay by ID: frames for this peer
+ * that are neither acknowledged, completed, nor withdrawn. The bus re-checks every withdrawal when
+ * it commits the reply, so this only decides what to ask for and explains refusals. Reasons never
+ * contain sender-controlled text other than peer IDs and the frame's op.
  */
 export function evaluateAutoCancel(cancel: Frame, peer: string, pending: ReadonlyMap<string, Frame>,
-  state: { replied: ReadonlySet<string>; cancelled: AutoCancelStore; cancelKinds: ReadonlySet<string> }): AutoCancelDecision {
+  state: { replied: ReadonlySet<string>; withdrawn: ReadonlySet<string> }): AutoCancelDecision {
   const id = cancel.parent;
   if (id === null) return { ok: false, reason: "it has no parent" };
   if (!AUTO_FRAME_ID_RE.test(id)) return { ok: false, reason: "its parent ID is outside [a-zA-Z0-9._-]{1,128}" };
   if (id === cancel.id) return { ok: false, reason: "it names itself" };
-  const rec = state.cancelled.get(id);
-  if (rec) {
-    if (rec.thread !== cancel.thread) return { ok: false, reason: "the target is in another thread" };
-    if (rec.from !== cancel.from) return { ok: false, reason: `the target was sent by ${rec.from}, not ${cancel.from}` };
-    return { ok: true, target: id, already: true };
-  }
   const target = pending.get(id);
-  if (!target) return { ok: false, reason: "the target is not a pending frame for this peer (unknown, acknowledged, or completed)" };
+  if (!target || state.withdrawn.has(id)) return { ok: true, target: id, existing: true };
   if (target.thread !== cancel.thread) return { ok: false, reason: "the target is in another thread" };
   if (target.to !== peer) return { ok: false, reason: `the target is addressed to ${target.to}` };
   if (target.op !== "send" && target.op !== "ask") return { ok: false, reason: `the target is a ${target.op}, not a request` };
   if (target.from !== cancel.from) return { ok: false, reason: `the target was sent by ${target.from}, not ${cancel.from}` };
+  if (target.meta.kind === CANCEL_KIND) return { ok: false, reason: "the target is itself a cancel" };
   if (state.replied.has(id)) return { ok: false, reason: "the target was already answered" };
-  const kind = target.meta.kind;
-  if (typeof kind === "string" && state.cancelKinds.has(kind)) return { ok: false, reason: "the target is itself a cancel" };
-  return { ok: true, target: id, already: false };
+  return { ok: true, target: id, existing: false };
+}
+
+/**
+ * Serializes `auto` runs of one peer on this machine (cursor and reply-log updates). Waits up to
+ * `waitMs` for a live holder; a lock left by a dead process is replaced.
+ */
+async function acquireRunLock(path: string, waitMs: number, log: (message: string) => void): Promise<() => void> {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const mine = `${process.pid} ${processStartTime(process.pid) ?? "-"}\n`;
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    try {
+      writeFileSync(path, mine, { flag: "wx", mode: 0o600 });
+      return () => { if (readLock(path)?.text === mine) unlinkSync(path); };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    const held = readLock(path);
+    if (!held) continue;
+    const [pidText, started] = held.text.trim().split(" ");
+    const pid = Number(pidText);
+    const live = Number.isInteger(pid) && pid > 0 && processAlive(pid) &&
+      (started === undefined || started === "-" || processStartTime(pid) === undefined || processStartTime(pid) === started);
+    if (!live) {
+      if (lockMatches(path, held)) {
+        unlinkSync(path);
+        log(`removed a stale run lock left by pid ${Number.isInteger(pid) ? pid : "?"}`);
+      }
+      continue;
+    }
+    if (Date.now() >= deadline) throw new Error(`Another auto run (pid ${pid}) holds ${path}; try again later`);
+    await sleep(50);
+  }
 }
 
 export interface AutoOptions {
@@ -2159,14 +2201,18 @@ export interface AutoOptions {
   cursorFile?: string;
   /** IDs of frames already answered, so a replay does not resubmit (the bus would dedupe anyway). */
   repliedFile?: string;
-  /** Frames withdrawn by `cancel-parent` rules (default `cursors/<peer>-auto.cancelled.json`). */
-  cancelledFile?: string;
+  /** Serializes runs of this peer (default `cursors/<peer>-auto.lock`). */
+  lockFile?: string;
+  /** How long to wait for another run to finish (default 30 s). */
+  lockWaitMs?: number;
   log?: (message: string) => void;
   connectWaitMs?: number;
   timeoutMs?: number;
   /** Test hooks for `{now_utc}` and `{host}`. */
   now?: () => Date;
   host?: string;
+  /** Test hook: runs just before a withdrawal is re-checked and submitted. */
+  beforeWithdraw?: (cancel: Frame, target: string) => Promise<void> | void;
 }
 
 export interface AutoResult {
@@ -2184,25 +2230,33 @@ export interface AutoResult {
  * One pass over this peer's replay: first applies every cancel in the batch, then answers frames
  * that match a rule, then checkpoints the leading run of handled frames (withdrawn frames count as
  * handled). The cursor never moves past a frame that was left for the agent, so `ack <seq>` after
- * handling the printed frames is still the agent's job.
+ * handling the printed frames is still the agent's job. Runs of one peer are serialized by a lock.
  */
 export async function runAuto(opts: AutoOptions): Promise<AutoResult> {
-  const { config, rules } = opts;
+  const { config } = opts;
   const log = opts.log ?? (() => {});
+  const lockFile = opts.lockFile ?? join(config.home, "cursors", `${config.peer}-auto.lock`);
+  const release = await acquireRunLock(lockFile, opts.lockWaitMs ?? 30_000, log);
+  try {
+    return await autoPass(opts, log);
+  } finally {
+    release();
+  }
+}
+
+async function autoPass(opts: AutoOptions, log: (message: string) => void): Promise<AutoResult> {
+  const { config, rules } = opts;
   const cursorFile = opts.cursorFile ?? defaultCursorFile(config);
   const repliedFile = opts.repliedFile ?? join(config.home, "cursors", `${config.peer}-auto.replied`);
-  const cancelledFile = opts.cancelledFile ?? join(config.home, "cursors", `${config.peer}-auto.cancelled.json`);
   mkdirSync(dirname(repliedFile), { recursive: true, mode: 0o700 });
   const replied = loadDedupe(repliedFile);
-  const cancelled = new AutoCancelStore(cancelledFile);
-  const cancelKinds = new Set(rules.rules.filter((rule) => rule.action === "cancel-parent").map((rule) => rule.kind));
   const host = opts.host ?? hostname();
   const now = opts.now ?? (() => new Date());
 
   const client = await connectWithRetry(config, readCursorFile(cursorFile), { waitMs: opts.connectWaitMs ?? 15_000, log });
   const unhandled: Frame[] = [];
   let count = 0;
-  let withdrawn = 0;
+  let withdrawnCount = 0;
   try {
     const replay: Frame[] = [];
     client.onFrame((frame) => replay.push(frame));
@@ -2214,9 +2268,11 @@ export async function runAuto(opts: AutoOptions): Promise<AutoResult> {
     }
     const pending = new Map(backlog.map((frame) => [frame.id, frame]));
     const answeredNow = new Set<string>();
+    /** Targets withdrawn (or confirmed withdrawn) in this run; the bus stops replaying them. */
+    const withdrawn = new Set<string>();
 
-    /** Submits the rule's reply to `frame`; true once the bus stored it. */
-    const answer = async (frame: Frame, rule: AutoRule, parentId?: string): Promise<boolean> => {
+    /** Submits the rule's reply to `frame`; returns the bus error, or undefined once it is stored. */
+    const answer = async (frame: Frame, rule: AutoRule, withdrawal?: { target: string; existing: boolean }) => {
       const body = renderAutoTemplate(rule.reply, {
         now_utc: now().toISOString().replace(/\.\d{3}Z$/, "Z"),
         frame_seq: frameCursor(frame),
@@ -2224,14 +2280,18 @@ export async function runAuto(opts: AutoOptions): Promise<AutoResult> {
         last_ack: readCursorFile(cursorFile) ?? "none",
         host,
         peer: config.peer,
-        parent_id: parentId ?? "none",
+        parent_id: withdrawal?.target ?? "none",
       }, rule.action);
       const key = `auto-${frame.id}`;
+      const meta: Record<string, unknown> = { idempotencyKey: key, auto: rule.kind };
+      if (withdrawal) {
+        meta.withdraws = withdrawal.target;
+        if (withdrawal.existing) meta.withdrawExisting = true;
+      }
       const reply = createFrame({
         id: idempotentFrameId(config.peer, frame.thread, key),
         from: config.peer, to: frame.from, op: frame.op === "send" ? "done" : "send",
-        thread: frame.thread, parent: frame.id, body,
-        meta: { idempotencyKey: key, auto: rule.kind },
+        thread: frame.thread, parent: frame.id, body, meta,
       });
       const result = await client.submit(reply, opts.timeoutMs ?? 10_000);
       if (result.status === "committed" || result.status === "held" || result.status === "escalated") {
@@ -2240,37 +2300,47 @@ export async function runAuto(opts: AutoOptions): Promise<AutoResult> {
         appendFileSync(repliedFile, `${frame.id}\n`, { mode: 0o600, flush: true });
         count += 1;
         log(`seq ${frameCursor(frame)} (${rule.kind}) from ${frame.from}: ${reply.op} ${result.status}`);
-        return true;
+        return undefined;
       }
-      log(`seq ${frameCursor(frame)} (${rule.kind}): reply ${result.status}${
-        result.error ? ` (${result.error})` : ""}; left for the agent`);
-      return false;
+      return `reply ${result.status}${result.error ? ` (${result.error})` : ""}`;
     };
 
     // Pass 1: every cancel in the batch, so a target is withdrawn before the ordered pass reaches it
-    // (the target usually comes first). The record is written before the reply, so a crash in between
-    // never shows a withdrawn frame to the agent; a failed reply removes it again.
+    // (the target usually comes first). The bus re-checks each withdrawal when it stores the reply.
     for (const frame of backlog) {
       const rule = matchAutoRule(rules, frame, config.peer);
-      if (!rule && frame.to === config.peer && typeof frame.meta.kind === "string" && cancelKinds.has(frame.meta.kind)) {
-        log(`seq ${frameCursor(frame)} (${frame.meta.kind}) from ${frame.from}: not cancelled, no rule allows this ${
+      if (!rule && frame.to === config.peer && frame.meta.kind === CANCEL_KIND &&
+          rules.rules.some((r) => r.action === "cancel-parent")) {
+        log(`seq ${frameCursor(frame)} (${CANCEL_KIND}) from ${frame.from}: not cancelled, no rule allows this ${
           frame.op} from this sender (or its ID is outside [a-zA-Z0-9._-]{1,128}); left for the agent`);
       }
       if (rule?.action !== "cancel-parent" || replied.has(frame.id)) continue;
-      const decision = evaluateAutoCancel(frame, config.peer, pending, { replied, cancelled, cancelKinds });
-      if (!decision.ok) {
-        log(`seq ${frameCursor(frame)} (${rule.kind}) from ${frame.from}: not cancelled, ${decision.reason}; left for the agent`);
+      const refuse = (reason: string) =>
+        log(`seq ${frameCursor(frame)} (${rule.kind}) from ${frame.from}: not cancelled, ${reason}; left for the agent`);
+      const decision = evaluateAutoCancel(frame, config.peer, pending, { replied, withdrawn });
+      if (!decision.ok) { refuse(decision.reason); continue; }
+      const target = pending.get(decision.target);
+      await opts.beforeWithdraw?.(frame, decision.target);
+      if (!decision.existing && target) {
+        // The agent may have acknowledged the target since the replay was taken.
+        const ack = readCursorFile(cursorFile);
+        if (ack !== null && cursorNumber(ack) >= cursorNumber(frameCursor(target))) {
+          refuse("the target was acknowledged meanwhile");
+          continue;
+        }
+      }
+      const error = await answer(frame, rule, decision);
+      if (error !== undefined) {
+        refuse(decision.existing
+          ? `the target is not pending for this peer (unknown, acknowledged, or completed): ${error}`
+          : error);
         continue;
       }
-      const target = pending.get(decision.target);
-      if (!decision.already) cancelled.set(decision.target, { thread: frame.thread, from: frame.from, by: frame.id });
-      if (await answer(frame, rule, decision.target)) {
-        if (!decision.already) withdrawn += 1;
-        log(decision.already
-          ? `seq ${frameCursor(frame)} (${rule.kind}): its target was already withdrawn`
-          : `seq ${target ? frameCursor(target) : "?"} withdrawn by its sender ${frame.from} (seq ${frameCursor(frame)})`);
-      } else if (!decision.already) {
-        cancelled.delete(decision.target);
+      withdrawn.add(decision.target);
+      if (decision.existing) log(`seq ${frameCursor(frame)} (${rule.kind}): its target was already withdrawn`);
+      else {
+        withdrawnCount += 1;
+        log(`seq ${target ? frameCursor(target) : "?"} withdrawn by its sender ${frame.from} (seq ${frameCursor(frame)})`);
       }
     }
 
@@ -2281,7 +2351,7 @@ export async function runAuto(opts: AutoOptions): Promise<AutoResult> {
       if (frame.op === "done") {
         unhandled.push(frame);
         handled = rules.autoAckDone;
-      } else if (frame.to === config.peer && cancelled.covers(frame)) {
+      } else if (withdrawn.has(frame.id)) {
         handled = true;
       } else {
         const rule = matchAutoRule(rules, frame, config.peer);
@@ -2289,8 +2359,12 @@ export async function runAuto(opts: AutoOptions): Promise<AutoResult> {
           handled = true;
           if (!answeredNow.has(frame.id)) log(`seq ${frameCursor(frame)} (${rule.kind}) already answered`);
         } else if (rule && rule.action === "reply") {
-          handled = await answer(frame, rule);
-          if (!handled) unhandled.push(frame);
+          const error = await answer(frame, rule);
+          handled = error === undefined;
+          if (!handled) {
+            log(`seq ${frameCursor(frame)} (${rule.kind}): ${error}; left for the agent`);
+            unhandled.push(frame);
+          }
         } else {
           unhandled.push(frame);
         }
@@ -2301,7 +2375,7 @@ export async function runAuto(opts: AutoOptions): Promise<AutoResult> {
   } finally {
     client.close();
   }
-  return { unhandled, replied: count, cancelled: withdrawn, cursor: readCursorFile(cursorFile) };
+  return { unhandled, replied: count, cancelled: withdrawnCount, cursor: readCursorFile(cursorFile) };
 }
 
 // ---- Loopback forwarder (remote peer side of the tunnel) ---------------------
@@ -2599,7 +2673,7 @@ async function cliAuto(args: string[]): Promise<number> {
   const { values } = parseCli(args, {
     ...PEER_OPTIONS,
     rules: { type: "string" }, "cursor-file": { type: "string" }, "replied-file": { type: "string" },
-    "cancelled-file": { type: "string" }, check: { type: "boolean" },
+    check: { type: "boolean" },
   });
   if (!values.rules) throw new Error("auto needs --rules <rules.json>");
   const peer = values.peer ?? process.env.BOTBUS_PEER;
@@ -2615,7 +2689,6 @@ async function cliAuto(args: string[]): Promise<number> {
     config, rules, log,
     cursorFile: values["cursor-file"] && resolve(values["cursor-file"]),
     repliedFile: values["replied-file"] && resolve(values["replied-file"]),
-    cancelledFile: values["cancelled-file"] && resolve(values["cancelled-file"]),
   });
   await writeStdout(result.unhandled.map(encodeFrameLine).join(""));
   log(`${result.replied} auto-replied, ${result.cancelled} withdrawn, ${result.unhandled.length} left for the agent; cursor ${
@@ -2860,7 +2933,7 @@ const USAGE = `Usage: node botbus.ts <command>
   send --to <peer> [--op send|ask|done] [--thread T] [--parent ID] (--body TEXT | --body-file PATH|-)
        [--kind K] [--risk high] [--idempotency-key K] [--coalesce K] [--ref URI]... [--meta JSON] [--id ID]
   pull [--once] [--no-advance] [--exec CMD] [--cursor-file PATH]
-  auto --rules rules.json [--check] [--cursor-file PATH] [--replied-file PATH] [--cancelled-file PATH]
+  auto --rules rules.json [--check] [--cursor-file PATH] [--replied-file PATH]
   ack <seq> [--cursor-file PATH]
   orca-bridge --bot <name> [--chat thread|new|<id>] [--quiet-kinds a,b] [--orca-from HANDLE] [--orca-bin PATH]
               [--no-done] [--once] [--chat-map-file PATH]
