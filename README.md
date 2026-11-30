@@ -45,6 +45,7 @@ Every peer command reads `BOTBUS_PEER` (or `--peer`), `BOTBUS_ENDPOINT` (or `--e
 
 ```sh
 node botbus.ts send --to muse --thread t1 --body "check CI"          # waits for the bus to store it
+node botbus.ts send --to muse --thread ops --kind ping --coalesce ping --body "ping"   # a fixed-kind message
 node botbus.ts send --op done --to human --thread t1 --parent <id> --idempotency-key reply-<id> --body-file - < result.md
 node botbus.ts pull --once                  # replay as JSONL on stdout, checkpoint each frame once written
 node botbus.ts pull --once --no-advance     # peek; then `node botbus.ts ack <meta.seq>` after handling
@@ -56,6 +57,27 @@ node botbus.ts serve ~/.botbus --tcp 127.0.0.1:7777   # adds a loopback TCP list
 
 The cursor file (default `$BOTBUS_HOME/cursors/<peer>.cursor`) is replaced atomically and never moves backward. A frame whose handler fails is not checkpointed and will be delivered again, so key side effects by `frame.id`.
 
+## Fixed-kind auto replies
+
+Some messages are fixed actions: heartbeats, receipt confirmations, status checks. A sender marks one with `send --kind <name>` (`meta.kind`, `[a-z0-9._-]{1,64}`; the bus's own `approval` kind is reserved). On the receiving machine, `auto` answers these from rules the **operator** writes there, with no model involved:
+
+```sh
+node botbus.ts auto --rules ~/botbus/rules.json --check   # validate only
+node botbus.ts auto --rules ~/botbus/rules.json > inbox.jsonl
+```
+
+```json
+{ "version": 1, "allowFrom": ["orca", "human"], "autoAckDone": false,
+  "rules": [{ "kind": "ping", "ops": ["send"], "reply": "pong {now_utc} last_ack={last_ack}" }] }
+```
+
+- `auto` connects like `pull --once`. A frame is answered only if its `op` is `send`/`ask`, its `from` is allowed (`allowFrom`, or the rule's own `from`), and its `meta.kind` matches a rule. A `send` gets a `done` and an `ask` gets a `send`, with `parent` set to the frame and the idempotency key `auto-<frame id>`, so retries never post twice. The frame is checkpointed after the reply is committed.
+- **The reply body is the rule's template, nothing else.** Placeholders are limited to values the process produces itself: `{now_utc}`, `{frame_seq}`, `{frame_id}` (sender-chosen, so only frames whose ID matches `[a-zA-Z0-9._-]{1,128}` are answered), `{last_ack}`, `{host}`, `{peer}`. There is no way to insert a frame's body, refs, or other sender-controlled fields; `auto` never reads them, and its logs never print them.
+- Every other frame is printed unchanged as JSONL and **not** acknowledged, for the agent and operator to handle as before. `done` frames are printed too, and are checkpointed only with `"autoAckDone": true`. The cursor advances only over the leading run of handled frames; frames answered after an unhandled one are remembered in `$BOTBUS_HOME/cursors/<peer>-auto.replied` and skipped when replayed.
+- The rules file must be a regular local file (not a symlink) owned by the user, not writable by group or others (0600 or 0644), and at most 64 KiB. Unknown fields, unknown placeholders, stray braces, and duplicate kinds are errors. Example: [docs/examples/muse-rules.json](docs/examples/muse-rules.json).
+
+This is not a way to make instructions look like something else. Rules are written by the operator on the receiving machine, matching uses structured fields only, and a peer's message text never reaches the model or the reply. Anything that needs judgement stays with the agent and the operator.
+
 ## Muse ↔ Orca over Tailscale
 
 ```
@@ -66,8 +88,8 @@ cron: pull --once / send                           botbus serve: Unix socket + 1
 ```
 
 - **Every link is dialed by Muse.** Muse cannot be woken and accepts no inbound connections, so frames for Muse wait in the log until its next scheduled `pull --once` collects them. Nothing on the tailnet connects to Muse.
-- The kernel still listens on loopback only. On gcp-us, `tailscale serve --tcp 7777 tcp://127.0.0.1:7777` exposes that one port to the tailnet, and the ACL allows only `tag:muse` to reach it. On Muse, `node botbus.ts forward --listen 127.0.0.1:7777 --to 100.97.30.118:7777` relays a loopback port outward through `tailscale nc` (this works with `tailscaled --tun=userspace-networking`), or through `--socks5 <addr>`. So the Muse client also talks plain loopback TCP.
-- `node botbus.ts orca-bridge --bot Blitzcrank` connects as `orca` and stays connected. Each `send`/`ask` to `orca` becomes an `orca orchestration send --to bot:Blitzcrank --chat new --type handoff` whose body carries the thread, frame ID, sender, the message, and the exact `node botbus.ts send ... --parent <id>` reply command. Each `done` becomes `--type status`; pass `--no-done` to skip these. The bridge checkpoints a frame only after the orca CLI succeeds, keeps a delivered-ID log to avoid posting twice after a crash, and reconnects on its own. The orca CLI needs a sender terminal, either `ORCA_TERMINAL_HANDLE` or `--orca-from <handle>`, so run the bridge inside an Orca terminal. A plain process (cron, nohup, `env -i`) fails with `no_active_sender_terminal` unless it passes `--orca-from` with a live Orca terminal's handle. The bridge refuses to start without one of the two.
+- The kernel still listens on loopback only. On gcp-us, `tailscale serve --tcp 7777 tcp://127.0.0.1:7777` exposes that one port to the tailnet, and the ACL allows only `tag:muse` to reach it. On Muse, `node botbus.ts forward --listen 127.0.0.1:7777 --to 100.97.30.118:7777` relays a loopback port outward through `tailscale nc` (this works with `tailscaled --tun=userspace-networking`), `--socks5 <addr>`, `--http-proxy <addr>` (an HTTP `CONNECT` proxy, e.g. a platform tunnel when its built-in Tailscale has no `nc`), or `--connect-cmd '<shim> {host} {port}'` (a stdin/stdout command, like ssh's ProxyCommand). So the Muse client also talks plain loopback TCP. Probe the port, not the process, to check that the forwarder is up: `pgrep -f 'botbus.ts forward'` also matches the shell running that check.
+- `node botbus.ts orca-bridge --bot Blitzcrank` connects as `orca` and stays connected. Each `send`/`ask` to `orca` becomes an `orca orchestration send --to bot:Blitzcrank --chat new --type handoff` whose body carries the thread, frame ID, sender, `kind` (if any; also in the subject), the message, and the exact `node botbus.ts send ... --parent <id>` reply command. Each `done` becomes `--type status`; pass `--no-done` to skip these. The bridge checkpoints a frame only after the orca CLI succeeds, keeps a delivered-ID log to avoid posting twice after a crash, and reconnects on its own. The orca CLI needs a sender terminal, either `ORCA_TERMINAL_HANDLE` or `--orca-from <handle>`, so run the bridge inside an Orca terminal. A plain process (cron, nohup, `env -i`) fails with `no_active_sender_terminal` unless it passes `--orca-from` with a live Orca terminal's handle. The bridge refuses to start without one of the two.
 - Operator steps (tag, ACL, auth key, `tailscale serve`, revocation): [docs/tailscale.md](docs/tailscale.md). The page to hand to Muse: [docs/muse.md](docs/muse.md).
 
 ## Default policies
