@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
-  BotBusClient, BotBusKernel, createFrame, createHitlGateExtension, encodeFrameLine,
+  BotBusClient, BotBusKernel, createFrame, encodeFrameLine,
   frameCursor, type BusExtension, type Frame,
 } from "./botbus.ts";
 
@@ -57,15 +57,6 @@ function watch(client: BotBusClient, predicate: (frame: Frame) => boolean): Prom
     });
     if (seen) unsubscribe();
   });
-}
-
-async function barrier(client: BotBusClient): Promise<void> {
-  const body = randomBytes(8).toString("hex");
-  const observed = watch(client, (frame) => frame.thread === "barrier" && frame.body === body);
-  // The default anti-loop policy allows bot-to-human and commands from human.
-  if (client.peerId !== "human") throw new Error("This helper requires the operator");
-  client.send("human", body, { thread: "barrier" });
-  await observed;
 }
 
 test("cursor follows append order across threads and restart; first subscriber gets replay", async (t) => {
@@ -138,66 +129,48 @@ test("duplicate IDs and thread-scoped idempotency keys are not appended or deliv
   assert.equal(bus.dag.latestCursor(), "2");
 });
 
-test("held task survives restart, retries reserve its key, and only the first decision takes effect", async (t) => {
+test("frames already in the log replay as stored, including records from an older bus", async (t) => {
   const f = fixture(t);
+  const dir = join(f.baseDir, "threads");
+  mkdirSync(dir);
+  const ask = createFrame({
+    id: "ask1", from: "orca", to: "human", op: "ask", thread: "work",
+    body: "older record",
+    meta: { kind: "approval", pendingApproval: send({ id: "nested" }), target: "muse" },
+  });
+  const decision = createFrame({
+    id: "dec1", from: "human", to: "orca", op: "send", thread: "work", parent: ask.id,
+    body: "allow", meta: { approvalDecision: "allow", decision: "allow" },
+  });
+  const delivered = createFrame({
+    id: "approval_old", from: "orca", to: "muse", op: "send", thread: "work", parent: decision.id,
+    body: "do the task", meta: { approvedBy: "human", risk: "high" },
+  });
+  const stored = [ask, decision, delivered].map((frame, index) =>
+    ({ ...frame, meta: { ...frame.meta, seq: index + 1 } }));
+  const path = join(dir, "work.jsonl");
+  const before = stored.map((frame) => JSON.stringify(frame)).join("\n") + "\n";
+  writeFileSync(path, before);
   let bus = await f.start();
-  const root = send({ from: "human", to: "orca" });
-  await bus.ingest(root);
-  const task = send({ parent: root.id, meta: { risk: "high", idempotencyKey: "needs-human" } });
-  await bus.ingest(task);
-  await bus.ingest(send({ ...task, id: "retry" }));
-  assert.equal(bus.dag.deriveStatus(root.thread, root.id), "waiting_ask");
-  assert.deepEqual(bus.dag.readThread(task.thread).map((frame) => frame.op), ["send", "ask"]);
-  await bus.close();
-  bus = await f.start();
-  const human = await f.connect(bus, "human");
+  assert.equal(readFileSync(path, "utf8"), before, "startup leaves the log bytes alone");
+  assert.equal(bus.dag.latestCursor(), "3");
+  assert.equal(bus.dag.getFrame(ask.id)?.meta.kind, "approval");
+  assert.equal(bus.dag.getFrame(delivered.id)?.meta.approvedBy, "human");
+  assert.equal(bus.dag.deriveStatus("work", ask.id), "running");
   const muse = await f.connect(bus, "muse");
-  const ask = await watch(human, (frame) => frame.meta.kind === "approval");
-  const invalid = watch(human, (frame) => frame.op === "sync" && !!frame.meta.error);
-  human.send("orca", "allow in the future", { thread: task.thread, parent: ask.id });
-  assert.match((await invalid).body, /must be allow or deny/);
-  const approved = watch(muse, (frame) => frame.meta.approvedBy === "human");
-  const decision = human.send("orca", "allow", { thread: task.thread, parent: ask.id });
-  human.send("orca", "deny", { thread: task.thread, parent: ask.id });
-  const delivered = await approved;
-  await barrier(human);
-  assert.equal(delivered.parent, decision.id);
-  assert.equal(delivered.id.startsWith("approval_"), true);
-  assert.equal(bus.dag.readThread(task.thread).length, 4);
-  assert.equal(bus.dag.deriveStatus(root.thread, root.id), "running");
+  const replay: Frame[] = [];
+  muse.onFrame((frame) => replay.push(frame))();
+  assert.deepEqual(replay.map((frame) => frame.id), [delivered.id]);
   await bus.close();
   bus = await f.start();
-  assert.equal(bus.dag.readThread(task.thread).filter((frame) => frame.meta.approvedBy).length, 1);
+  assert.equal(bus.dag.latestCursor(), "3", "restart does not append anything for the old records");
+  assert.equal(readFileSync(path, "utf8"), before);
 });
 
-test("recovers a committed decision whose outcome was not appended", async (t) => {
-  const f = fixture(t);
-  let bus = await f.start([{
-    name: "fail-on-decision",
-    afterAppend(frame) {
-      if (frame.meta.approvalDecision) throw new Error("injected interruption after decision append");
-    },
-  }, createHitlGateExtension()]);
-  const task = send({ meta: { risk: "high" } });
-  await bus.ingest(task);
-  const deny = send({ from: "human", to: "orca", parent: task.id, body: "deny" });
-  await assert.rejects(bus.ingest(deny), /injected interruption/);
-  assert.deepEqual(bus.dag.readThread(task.thread).map((frame) => frame.op), ["ask", "send"]);
-  await bus.close();
-  bus = await f.start();
-  const outcome = bus.dag.readThread(task.thread).at(-1);
-  assert.equal(outcome?.op, "done");
-  assert.equal(outcome?.parent, deny.id);
-  assert.equal(outcome?.meta.denied, true);
-  await bus.close();
-  bus = await f.start();
-  assert.equal(bus.dag.readThread(task.thread).length, 3);
-});
-
-test("sockets authenticate before replay and cannot write as another peer or claim approval", async (t) => {
+test("sockets authenticate before replay and cannot write as another peer or set server fields", async (t) => {
   const f = fixture(t);
   const bus = await f.start();
-  await bus.ingest(send({ meta: { risk: "high" } }));
+  await bus.ingest(send());
   await assert.rejects(
     BotBusClient.connect("human", bus.endpoint, { token: f.peerTokens.orca }), /authentication failed/,
   );
@@ -206,7 +179,7 @@ test("sockets authenticate before replay and cannot write as another peer or cla
   orca.emitRaw(send({ from: "human" }));
   assert.match((await senderError).body, /authenticated writer/);
   const reservedError = watch(orca, (frame) => frame.op === "sync" && !!frame.meta.error);
-  orca.emitRaw(send({ meta: { risk: "high", approvedBy: "human" } }));
+  orca.emitRaw(send({ meta: { kind: "circuit_breaker" } }));
   assert.match((await reservedError).body, /reserved server fields/);
   const observer = await f.connect(bus, "*");
   const observerError = watch(observer, (frame) => frame.op === "sync" && !!frame.meta.error);
