@@ -97,7 +97,8 @@ orca terminal create --keep-open --title botbus-orca-bridge --command \
 
 可选参数：
 
-- `--chat <id>`：投递到 Blitzcrank 已有的某个对话。默认 `new`，每个任务开一个新对话。
+- `--chat thread|new|<id>`：handoff 投到哪个对话。默认 `thread`：同一个 botbus thread 的任务进同一个对话，第一次用 `new` 开新对话，之后复用（映射存在 `~/.botbus/cursors/orca-orca-bridge.chats.json`）；对话被关掉或不存在时自动再开一个。`new` 每个任务开一个新对话，`<id>` 固定投到某个已有对话。
+- `--quiet-kinds <a,b>`：命中 `meta.kind` 的消息，以及未显式设置 kind 且 `meta.auto` 命中的自动回复，只记录一行无正文的摘要并推进 checkpoint。手写回复和带有非静默 kind 的回复照常投递。默认 `ping,ack-request`，`--quiet-kinds ""` 关闭。
 - `--orca-bin <path>`：指定 orca CLI 的路径。`orca` 不在 PATH 里时用，例如 `~/.config/orca/linux-orca-cli-shim/orca`。
 - `--no-done`：不转发 `done` 帧。默认会把 `done` 作为 `status` 投进 Blitzcrank 的 Home Chat。
 

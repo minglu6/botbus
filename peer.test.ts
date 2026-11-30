@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createConnection, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
   BotBusClient, BotBusKernel, advanceCursorFile, consumeFrames, createFrame, formatOrcaDelivery,
-  frameCursor, orcaCliDeliver, peerSend, readCursorFile, runOrcaBridge, startForwarder,
-  type Frame, type OrcaDelivery, type PeerConfig,
+  frameCursor, orcaCliDeliver, OrcaChatGoneError, peerSend, readCursorFile, runOrcaBridge, startForwarder,
+  type Frame, type OrcaDeliverTarget, type OrcaDelivery, type PeerConfig,
 } from "./botbus.ts";
 
 const SCRIPT = join(import.meta.dirname, "botbus.ts");
@@ -281,7 +281,7 @@ echo '{"ok":true,"result":{"messageId":"msg_1"}}'
   await deliver({ type: "handoff", subject: "S", body: "BODY", frame });
   assert.deepEqual(readFileSync(join(dir, "args"), "utf8").trim().split("\n"), [
     "orchestration", "send", "--to", "bot:Blitzcrank", "--type", "handoff", "--subject", "S",
-    "--body-file", "-", "--json", "--chat", "new", "--from", "term_abc",
+    "--body-file", "-", "--json", "--chat", "new", "--full", "--from", "term_abc",
   ]);
   assert.equal(readFileSync(join(dir, "stdin"), "utf8"), "BODY");
   await deliver({ type: "status", subject: "S", body: "B", frame });
@@ -367,4 +367,180 @@ test("forward relays a loopback port through a SOCKS5 proxy", async (t) => {
   await roundTripThrough(fw.port, f);
   assert.equal(requested[0], "100.97.30.118:7777");
   await assert.rejects(startForwarder({ listen: "0.0.0.0:0", target: "1.2.3.4:1" }), /loopback only/);
+});
+
+test("orca-bridge logs and checkpoints quiet kinds (and replies to them) without delivering", async (t) => {
+  const f = await fixture(t);
+  // orca's own heartbeat to muse; the bridge never receives it, only muse's reply naming it.
+  const ping = createFrame({ from: "orca", to: "muse", op: "send", thread: "ops", body: "ping", meta: { kind: "ping" } });
+  await f.bus.ingest(ping);
+  await f.bus.ingest(createFrame({ from: "muse", to: "orca", op: "done", thread: "ops", parent: ping.id,
+    body: "pong SECRET-BODY", meta: { auto: "ping", idempotencyKey: `auto-${ping.id}` } }));
+  const ackReq = createFrame({ from: "muse", to: "orca", op: "send", thread: "ops", body: "ack?", meta: { kind: "ack-request" } });
+  await f.bus.ingest(ackReq);
+  const manual = createFrame({ from: "muse", to: "orca", op: "done", thread: "ops", parent: ping.id,
+    body: "manual reply SECRET-BODY" });
+  const followup = createFrame({ from: "muse", to: "orca", op: "send", thread: "ops", parent: ackReq.id,
+    body: "manual follow-up SECRET-BODY" });
+  const alert = createFrame({ from: "muse", to: "orca", op: "send", thread: "ops", parent: ackReq.id,
+    body: "alert SECRET-BODY", meta: { kind: "alert", auto: "ping" } });
+  await f.bus.ingest(manual);
+  await f.bus.ingest(followup);
+  await f.bus.ingest(alert);
+  const task = createFrame({ from: "orca", to: "muse", op: "send", thread: "w", body: "real work" });
+  await f.bus.ingest(task);
+  const result = createFrame({ from: "muse", to: "orca", op: "done", thread: "w", parent: task.id, body: "result" });
+  await f.bus.ingest(result);
+
+  const orca = delivered();
+  const notes: string[] = [];
+  const cursorFile = join(f.baseDir, "cursors", "q.cursor");
+  await runOrcaBridge({
+    config: f.config("orca"), deliver: orca.deliver, cursorFile, dedupeFile: join(f.baseDir, "cursors", "q.delivered"),
+    chatMapFile: join(f.baseDir, "cursors", "q.chats.json"), once: true, log: (m) => notes.push(m),
+  });
+  assert.deepEqual(orca.calls.map((d) => d.frame.id), [manual.id, followup.id, alert.id, result.id]);
+  assert.equal(readCursorFile(cursorFile), "8", "quiet frames are checkpointed");
+  const quiet = notes.filter((m) => m.startsWith("quiet "));
+  assert.equal(quiet.length, 2);
+  assert.match(quiet[0], /^quiet done \S+ from muse \[ops\] \(kind ping, seq 2\): not delivered$/);
+  assert.match(quiet[1], /^quiet send \S+ from muse \[ops\] \(kind ack-request, seq 3\): not delivered$/);
+  assert.equal(notes.some((m) => m.includes("SECRET-BODY")), false, "the log never carries a body");
+});
+
+test("orca-bridge CLI accepts an empty --quiet-kinds override", posixOnly, async (t) => {
+  const f = await fixture(t);
+  const ping = createFrame({ from: "muse", to: "orca", op: "send", thread: "ops", body: "ping", meta: { kind: "ping" } });
+  await f.bus.ingest(ping);
+  const fake = join(f.baseDir, "orca");
+  writeFileSync(fake, '#!/bin/sh\ncat >/dev/null\nprintf "%s\\n" \'{"ok":true}\'\n', { mode: 0o700 });
+  const out = await run(["orca-bridge", "--bot", "Blitzcrank", "--orca-bin", fake, "--once", "--quiet-kinds", ""], {
+    BOTBUS_HOME: f.baseDir, BOTBUS_TOKEN_FILE: f.peersFile, ORCA_TERMINAL_HANDLE: "term_fake",
+    BOTBUS_ORCA_QUIET_KINDS: "ping",
+  });
+  assert.equal(out.code, 0, out.stderr);
+  assert.ok(out.stderr.includes(`delivered send ${ping.id}`));
+  assert.equal(readCursorFile(join(f.baseDir, "cursors", "orca-orca-bridge.cursor")), "1");
+});
+
+function chatDeliverer() {
+  const state = {
+    calls: [] as { thread: string; type: string; chat?: string }[],
+    gone: new Set<string>(),
+    next: 1,
+    async deliver(d: OrcaDelivery, target: OrcaDeliverTarget = {}) {
+      state.calls.push({ thread: d.frame.thread, type: d.type, chat: target.chat });
+      if (target.chat && state.gone.has(target.chat)) throw new OrcaChatGoneError(target.chat, "bot_chat_not_found");
+      return target.chat === "new" ? { chatId: `chat-${state.next++}` } : {};
+    },
+  };
+  return state;
+}
+
+test("orca-bridge keeps one bot chat per thread and reopens one when it is gone", async (t) => {
+  const f = await fixture(t);
+  const task = (thread: string, body: string) => createFrame({ from: "muse", to: "orca", op: "send", thread, body });
+  for (const frame of [task("t1", "a"), task("t1", "b"), task("t2", "c")]) await f.bus.ingest(frame);
+  const orca = chatDeliverer();
+  const chatMapFile = join(f.baseDir, "cursors", "c.chats.json");
+  const opts = {
+    config: f.config("orca"), deliver: orca.deliver, chatMapFile, once: true,
+    cursorFile: join(f.baseDir, "cursors", "c.cursor"), dedupeFile: join(f.baseDir, "cursors", "c.delivered"),
+  };
+  await runOrcaBridge(opts);
+  assert.deepEqual(orca.calls.map((c) => [c.thread, c.chat]), [["t1", "new"], ["t1", "chat-1"], ["t2", "new"]]);
+  assert.deepEqual(JSON.parse(readFileSync(chatMapFile, "utf8")), { version: 1, threads: { t1: "chat-1", t2: "chat-2" } });
+  if (process.platform !== "win32") assert.equal(statSync(chatMapFile).mode & 0o777, 0o600);
+
+  // The map survives a restart; a closed chat is dropped and the thread opens a new one.
+  orca.gone.add("chat-1");
+  await f.bus.ingest(task("t1", "d"));
+  await f.bus.ingest(task("t2", "e"));
+  await runOrcaBridge(opts);
+  assert.deepEqual(orca.calls.slice(3).map((c) => [c.thread, c.chat]), [["t1", "chat-1"], ["t1", "new"], ["t2", "chat-2"]]);
+  assert.deepEqual(JSON.parse(readFileSync(chatMapFile, "utf8")).threads, { t1: "chat-3", t2: "chat-2" });
+
+  // An explicit --chat bypasses the map.
+  await f.bus.ingest(task("t1", "f"));
+  await runOrcaBridge({ ...opts, chat: "new" });
+  assert.deepEqual(orca.calls.at(-1), { thread: "t1", type: "handoff", chat: "new" });
+  assert.deepEqual(JSON.parse(readFileSync(chatMapFile, "utf8")).threads, { t1: "chat-3", t2: "chat-2" });
+
+  await f.bus.ingest(task("t1", "g"));
+  const targets: (string | undefined)[] = [];
+  await assert.rejects(runOrcaBridge({
+    ...opts,
+    async deliver(_delivery, target) {
+      targets.push(target?.chat);
+      throw new Error("temporary Orca failure");
+    },
+  }), /temporary Orca failure/);
+  assert.deepEqual(targets, ["chat-3"]);
+  assert.deepEqual(JSON.parse(readFileSync(chatMapFile, "utf8")).threads, { t1: "chat-3", t2: "chat-2" });
+
+  for (const [invalid, error] of [["{", /not valid JSON/], ["{}", /has no "threads" map/]] as const) {
+    writeFileSync(chatMapFile, invalid);
+    await assert.rejects(runOrcaBridge(opts), error);
+  }
+});
+
+test("orca-bridge checkpoints a delivered handoff even if the chat map cannot be saved", async (t) => {
+  const f = await fixture(t);
+  const chatMapFile = join(f.baseDir, "chats.json");
+  const cursorFile = join(f.baseDir, "bridge.cursor");
+  const handoff = createFrame({ from: "muse", to: "orca", op: "send", thread: "ops", body: "task" });
+  await f.bus.ingest(handoff);
+  const notes: string[] = [];
+  await runOrcaBridge({
+    config: f.config("orca"), chatMapFile, cursorFile, once: true, log: (message) => notes.push(message),
+    async deliver() {
+      mkdirSync(`${chatMapFile}.tmp-${process.pid}`);
+      return { chatId: "chat-1" };
+    },
+  });
+  assert.equal(readCursorFile(cursorFile), "1");
+  assert.match(notes.join("\n"), /could not save the chat map/);
+});
+
+test("orcaCliDeliver reports the new chat only once orca bot chats confirms it; a gone chat is typed", posixOnly, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "bbo-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const fake = join(dir, "orca");
+  // Mirrors orca's JSON: `send --json --full` returns the stored message (to_handle names the
+  // chat's session); `bot chats --json` lists the bot's chats; errors are {"ok":false,"error":{...}}.
+  writeFileSync(fake, `#!/bin/sh
+printf '%s\\n' "$@" >> "${dir}/calls"
+echo -- >> "${dir}/calls"
+if [ "$1" = bot ]; then
+  echo '{"id":"r","ok":true,"result":{"bot":"Blitzcrank","chats":[{"id":"11111111-aaaa","title":"x","closed":false},{"id":"22222222-bbbb","closed":true}]}}'
+  exit 0
+fi
+cat > /dev/null
+case "$*" in
+  *"--chat 33333333-cccc"*) echo '{"ok":false,"error":{"code":"bot_chat_not_found","message":"Blitzcrank has no chat 33333333-cccc"}}'; exit 1;;
+  *"--chat new"*) echo "{\\"id\\":\\"r\\",\\"ok\\":true,\\"result\\":{\\"message\\":{\\"id\\":\\"msg_1\\",\\"to_handle\\":\\"orca_session_id:$NEW_CHAT\\"}}}";;
+  *) echo '{"ok":true,"result":{"messageId":"msg_2"}}';;
+esac
+`, { mode: 0o700 });
+  const frame = createFrame({ from: "muse", to: "orca", op: "send", thread: "t", body: "hi" });
+  const deliver = orcaCliDeliver({ bin: fake, bot: "Blitzcrank", from: "term_abc" });
+  const handoff: OrcaDelivery = { type: "handoff", subject: "S", body: "B", frame };
+  try {
+    process.env.NEW_CHAT = "11111111-aaaa";
+    assert.deepEqual(await deliver(handoff, { chat: "new" }), { chatId: "11111111-aaaa" });
+    process.env.NEW_CHAT = "22222222-bbbb";
+    assert.deepEqual(await deliver(handoff, { chat: "new" }), {}, "a closed chat is not reported");
+    process.env.NEW_CHAT = "99999999-dddd";
+    assert.deepEqual(await deliver(handoff, { chat: "new" }), {}, "an unlisted chat is not reported");
+  } finally {
+    delete process.env.NEW_CHAT;
+  }
+  assert.deepEqual(await deliver(handoff, { chat: "11111111-aaaa" }), {});
+  const calls = readFileSync(join(dir, "calls"), "utf8").split("--\n").filter(Boolean).map((c) => c.trim().split("\n"));
+  assert.deepEqual(calls[1], ["bot", "chats", "--bot", "Blitzcrank", "--json"]);
+  assert.deepEqual(calls.at(-1)!.slice(-4), ["--chat", "11111111-aaaa", "--from", "term_abc"]);
+  assert.equal(calls.at(-1)!.includes("--full"), false);
+  await assert.rejects(deliver(handoff, { chat: "33333333-cccc" }),
+    (error: unknown) => error instanceof OrcaChatGoneError && error.chat === "33333333-cccc" && /bot_chat_not_found/.test(error.message));
+  assert.equal(existsSync(join(dir, "stdin")), false);
 });

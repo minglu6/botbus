@@ -17,6 +17,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   appendFileSync,
   closeSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -588,6 +589,68 @@ export interface BusServerOptions {
   extraEndpoints?: string[];
   peerTokens: Readonly<Record<string, string>>;
   extensions?: BusExtension[];
+  /** Operator notices, such as clearing a stale lock (default: stderr). */
+  log?: (message: string) => void;
+}
+
+const BOOT_ID_RE = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const LOCK_RE = /^([1-9][0-9]{0,9})(?: ([a-f0-9-]+) ([0-9]+))?\n?$/;
+
+function procText(path: string): string | undefined {
+  if (process.platform !== "linux") return undefined;
+  try { return readFileSync(path, "utf8"); } catch { return undefined; }
+}
+
+function processStartTime(pid: number): string | undefined {
+  const stat = procText(`/proc/${pid}/stat`);
+  if (!stat) return undefined;
+  // The parenthesized command can contain spaces and parentheses. Field 3 follows its last ')'.
+  const time = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/)[19];
+  return time && /^[0-9]+$/.test(time) ? time : undefined;
+}
+
+interface LockSnapshot { text: string; dev: bigint; ino: bigint }
+
+function readLock(path: string): LockSnapshot | undefined {
+  let fd: number;
+  try { fd = openSync(path, "r"); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  try {
+    const { dev, ino } = fstatSync(fd, { bigint: true });
+    return { dev, ino, text: readFileSync(fd, "utf8") };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function lockMatches(path: string, expected: LockSnapshot): boolean {
+  const current = readLock(path);
+  return current?.dev === expected.dev && current.ino === expected.ino && current.text === expected.text;
+}
+
+/** Whether a process with this ID exists. EPERM means it exists but belongs to someone else. */
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+/** Resolves true when a connect to this Unix socket path is refused or the path is gone. */
+function socketHasNoListener(path: string): Promise<boolean> {
+  return new Promise((res) => {
+    const socket = createConnection(path);
+    const timer = setTimeout(() => { socket.destroy(); res(false); }, 2000);
+    socket.once("connect", () => { clearTimeout(timer); socket.destroy(); res(false); });
+    socket.once("error", (error: NodeJS.ErrnoException) => {
+      clearTimeout(timer);
+      res(error.code === "ECONNREFUSED" || error.code === "ENOENT");
+    });
+  });
 }
 
 function tokenHash(token: string): Buffer {
@@ -610,6 +673,7 @@ export class BotBusKernel {
   public readonly endpoints: string[];
   private readonly baseDir: string;
   private readonly lockPath: string;
+  private readonly log: (message: string) => void;
   private readonly extensions: BusExtension[];
   private readonly tokenHashes = new Map<string, Buffer>();
   private readonly peers = new Map<string, Set<Socket>>();
@@ -624,6 +688,7 @@ export class BotBusKernel {
   constructor(opts: BusServerOptions) {
     this.baseDir = resolve(opts.baseDir);
     this.lockPath = join(this.baseDir, "writer.lock");
+    this.log = opts.log ?? ((message) => console.error(`botbus: ${message}`));
     this.endpoint = opts.endpoint ?? defaultEndpoint(this.baseDir);
     this.endpoints = [this.endpoint, ...(opts.extraEndpoints ?? [])];
     if (new Set(this.endpoints).size !== this.endpoints.length) throw new Error("Duplicate bus endpoint");
@@ -672,10 +737,8 @@ export class BotBusKernel {
   public async start(): Promise<void> {
     if (this.lockHeld || this.closing) throw new Error("Bus is already started or closed");
     mkdirSync(this.baseDir, { recursive: true, mode: 0o700 });
-    const fd = openSync(this.lockPath, "wx", 0o600);
-    this.lockHeld = true;
+    await this.acquireLock();
     try {
-      try { writeFileSync(fd, `${process.pid}\n`); } finally { closeSync(fd); }
       this.store = new DagStore(this.baseDir);
       for (const ext of this.extensions) await ext.onStart?.(this.ctx);
       for (const endpoint of this.endpoints) {
@@ -704,6 +767,113 @@ export class BotBusKernel {
 
   public close(): Promise<void> {
     return this.closing ??= this.shutdown();
+  }
+
+  private tryCreateLock(record: string): boolean {
+    try {
+      writeFileSync(this.lockPath, record, { mode: 0o600, flag: "wx" });
+      this.lockHeld = true;
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+      throw error;
+    }
+  }
+
+  private lockOwner(lock: LockSnapshot): { pid: number; bootId?: string; startTime?: string } {
+    const match = LOCK_RE.exec(lock.text);
+    const pid = Number(match?.[1]);
+    if (!match || pid > 0x7fffffff || (match[2] && !BOOT_ID_RE.test(match[2]))) {
+      throw new Error(`${this.lockPath} does not hold a process ID, so botbus cannot tell whether a writer is ` +
+        "running. Check that no botbus serve uses this directory, then remove the file and start again");
+    }
+    return { pid, bootId: match[2], startTime: match[3] };
+  }
+
+  /**
+   * Takes the writer lock, clearing it first when its process is gone (kill -9, reboot). Only the
+   * holder of `writer.lock.break` may remove a lock, so two starters can never both win: one that
+   * finds a fresh lock under the break lock refuses like any other.
+   */
+  private async acquireLock(): Promise<void> {
+    const bootId = BOOT_ID_RE.exec(procText("/proc/sys/kernel/random/boot_id")?.trim() ?? "")?.[0];
+    const startTime = processStartTime(process.pid);
+    const record = bootId && startTime
+      ? `${process.pid} ${bootId} ${startTime}\n`
+      : `${process.pid}\n`;
+    if (this.tryCreateLock(record)) return;
+    const refuse = (pid: number) => new Error(
+      `Another botbus writer (pid ${pid}) holds ${this.lockPath}; stop it first or use another data directory`);
+    const staleOwner = (lock: LockSnapshot): number => {
+      const owner = this.lockOwner(lock);
+      if (bootId && owner.bootId && bootId !== owner.bootId) return owner.pid;
+      if (owner.startTime) {
+        const current = processStartTime(owner.pid);
+        if (current && current !== owner.startTime) return owner.pid;
+      }
+      if (processAlive(owner.pid)) throw refuse(owner.pid);
+      return owner.pid;
+    };
+    const first = readLock(this.lockPath);
+    if (first) staleOwner(first);
+    const breakPath = `${this.lockPath}.break`;
+    const breakRecord = `${process.pid} ${randomBytes(16).toString("hex")}\n`;
+    try {
+      writeFileSync(breakPath, breakRecord, { mode: 0o600, flag: "wx" });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      throw new Error(`${breakPath} exists: another botbus serve is clearing a stale lock. ` +
+        "If none is starting, remove that file and start again");
+    }
+    const recovery = readLock(breakPath);
+    if (recovery?.text !== breakRecord) throw new Error(`${breakPath} changed while starting; try again`);
+    try {
+      // Re-read under the break lock: another starter may have replaced the stale lock meanwhile.
+      const lock = readLock(this.lockPath);
+      if (lock) {
+        const pid = staleOwner(lock);
+        const verifyLocks = () => {
+          if (!lockMatches(breakPath, recovery) || !lockMatches(this.lockPath, lock)) {
+            throw new Error("Writer lock changed during stale lock recovery; try again");
+          }
+        };
+        await this.removeStaleSockets(verifyLocks);
+        verifyLocks();
+        unlinkSync(this.lockPath);
+        this.log(`removed stale ${this.lockPath} left by pid ${pid}`);
+      }
+      if (!this.tryCreateLock(record)) throw new Error(`${this.lockPath} was created by another writer while starting`);
+    } finally {
+      if (lockMatches(breakPath, recovery)) unlinkSync(breakPath);
+    }
+  }
+
+  /** After a stale lock: unlink a leftover Unix socket, only if it is a socket nobody listens on. */
+  private async removeStaleSockets(verifyLocks: () => void): Promise<void> {
+    if (process.platform === "win32") return;
+    for (const endpoint of this.endpoints) {
+      if (endpoint.startsWith("tcp://")) continue;
+      let stat;
+      try { stat = lstatSync(endpoint); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw error;
+      }
+      if (!stat.isSocket()) throw new Error(`${endpoint} exists and is not a socket; remove or move it first`);
+      if (!(await socketHasNoListener(endpoint))) {
+        throw new Error(`${endpoint} is still accepting connections; stop that listener first`);
+      }
+      try {
+        const current = lstatSync(endpoint);
+        if (!current.isSocket() || current.dev !== stat.dev || current.ino !== stat.ino) {
+          throw new Error(`${endpoint} changed while checking it; try again`);
+        }
+        verifyLocks();
+        unlinkSync(endpoint);
+        this.log(`removed stale socket ${endpoint}`);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
   }
 
   private async shutdown(): Promise<void> {
@@ -1382,7 +1552,26 @@ export interface OrcaDelivery {
   frame: Frame;
 }
 
-export type OrcaDeliver = (delivery: OrcaDelivery) => Promise<void>;
+export interface OrcaDeliverTarget {
+  /** `new`, a chat ID, or `""` for Home Chat; overrides the deliverer's own `chat` for a handoff. */
+  chat?: string;
+}
+
+export interface OrcaDeliverResult {
+  /** The bot chat a `--chat new` handoff opened, once confirmed by `orca bot chats`. */
+  chatId?: string;
+}
+
+export type OrcaDeliver = (delivery: OrcaDelivery, target?: OrcaDeliverTarget) => Promise<OrcaDeliverResult | void>;
+
+/** Delivery to a specific chat failed because that chat no longer exists or takes no mail. */
+export class OrcaChatGoneError extends Error {
+  public readonly chat: string;
+  constructor(chat: string, detail: string) {
+    super(`orca chat ${chat} is gone: ${detail}`);
+    this.chat = chat;
+  }
+}
 
 function shQuote(value: string): string {
   return /^[A-Za-z0-9_@%+=:,./-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
@@ -1457,32 +1646,121 @@ export interface OrcaCliOptions {
   timeoutMs?: number;
 }
 
-/** The real delivery: `orca orchestration send --to bot:<bot> ...` with the body on stdin. */
-export function orcaCliDeliver(opts: OrcaCliOptions): OrcaDeliver {
-  return (delivery) => new Promise<void>((res, rej) => {
-    const args = ["orchestration", "send", "--to", `bot:${opts.bot}`, "--type", delivery.type,
-      "--subject", delivery.subject, "--body-file", "-", "--json"];
-    const chat = opts.chat ?? "new";
-    if (delivery.type === "handoff" && chat) args.push("--chat", chat);
-    if (opts.from) args.push("--from", opts.from);
-    const child = spawn(opts.bin ?? "orca", args, { stdio: ["pipe", "pipe", "pipe"] });
+interface OrcaRun { code: number | null; signal: NodeJS.Signals | null; out: string; err: string; json: unknown }
+
+function runOrca(bin: string, args: string[], stdin: string, timeoutMs: number): Promise<OrcaRun> {
+  return new Promise<OrcaRun>((res, rej) => {
+    const child = spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"] });
     let out = "";
     let err = "";
-    child.stdout.on("data", (chunk) => { if (out.length < 65536) out += chunk; });
+    child.stdout.on("data", (chunk) => { if (out.length < 1 << 20) out += chunk; });
     child.stderr.on("data", (chunk) => { if (err.length < 65536) err += chunk; });
     child.stdin.on("error", () => {});
-    const timer = setTimeout(() => child.kill("SIGTERM"), opts.timeoutMs ?? 60_000);
+    const timer = setTimeout(() => child.kill("SIGTERM"), timeoutMs);
     child.once("error", (error) => { clearTimeout(timer); rej(error); });
-    child.once("close", (code, sig) => {
+    child.once("close", (code, signal) => {
       clearTimeout(timer);
-      let ok = code === 0;
-      try { if (JSON.parse(out).ok === false) ok = false; } catch { /* non-JSON output: trust the exit code */ }
-      if (ok) return res();
-      const detail = (err || out).trim().split("\n").at(-1) ?? "";
-      rej(new Error(`orca exited with ${code ?? sig}: ${detail.slice(0, 500)}`));
+      let json: unknown;
+      try { json = JSON.parse(out); } catch { /* non-JSON output: rely on the exit code */ }
+      res({ code, signal, out, err, json });
     });
-    child.stdin.end(delivery.body);
+    child.stdin.end(stdin);
   });
+}
+
+const ORCA_CHAT_GONE_RE = /bot_chat_not_found|bot_chat_closed|has no chat|chat (?:is )?closed|takes no mail/i;
+const ORCA_SESSION_HANDLE_RE = /^orca_session_id:([A-Za-z0-9-]{8,128})$/;
+
+/**
+ * The real delivery: `orca orchestration send --to bot:<bot> ...` with the body on stdin.
+ *
+ * For a `--chat new` handoff it also asks for the full record (`--json --full`): the stored
+ * message's `to_handle` is `orca_session_id:<id>` of the chat Orca just opened. That ID is only
+ * returned after `orca bot chats --bot <bot> --json` lists it as an open chat of this bot, so a
+ * changed CLI output never maps a thread to a wrong chat; it just keeps opening new ones.
+ */
+export function orcaCliDeliver(opts: OrcaCliOptions): OrcaDeliver {
+  const bin = opts.bin ?? process.env.ORCA_CLI_COMMAND ?? "orca";
+  const timeoutMs = opts.timeoutMs ?? 60_000;
+  const failure = (run: OrcaRun) => {
+    const error = (run.json as { error?: { code?: unknown; message?: unknown } } | undefined)?.error;
+    const fromJson = error && typeof error === "object"
+      ? [error.code, error.message].filter((v) => typeof v === "string").join(": ") : "";
+    const lastLine = (run.err || (fromJson ? "" : run.out)).trim().split("\n").at(-1) ?? "";
+    const detail = [fromJson, lastLine].filter((part, i, all) => part && !(i === 1 && all[0] && part.includes(all[0])))
+      .join("; ");
+    return `orca exited with ${run.code ?? run.signal}: ${detail.slice(0, 500)}`;
+  };
+  const ok = (run: OrcaRun) => run.code === 0 && (run.json as { ok?: unknown } | undefined)?.ok !== false;
+
+  async function confirmChat(id: string): Promise<boolean> {
+    const run = await runOrca(bin, ["bot", "chats", "--bot", opts.bot, "--json"], "", timeoutMs);
+    if (!ok(run)) return false;
+    const chats = (run.json as { result?: { chats?: unknown } } | undefined)?.result?.chats;
+    return Array.isArray(chats) && chats.some((chat) =>
+      chat && typeof chat === "object" && (chat as { id?: unknown }).id === id &&
+      (chat as { closed?: unknown }).closed !== true);
+  }
+
+  return async (delivery, target = {}) => {
+    const chat = target.chat ?? opts.chat ?? "new";
+    const handoffChat = delivery.type === "handoff" && chat ? chat : undefined;
+    const args = ["orchestration", "send", "--to", `bot:${opts.bot}`, "--type", delivery.type,
+      "--subject", delivery.subject, "--body-file", "-", "--json"];
+    if (handoffChat) args.push("--chat", handoffChat);
+    if (handoffChat === "new") args.push("--full");
+    if (opts.from) args.push("--from", opts.from);
+    const run = await runOrca(bin, args, delivery.body, timeoutMs);
+    if (!ok(run)) {
+      const message = failure(run);
+      if (handoffChat && handoffChat !== "new" && ORCA_CHAT_GONE_RE.test(message)) {
+        throw new OrcaChatGoneError(handoffChat, message);
+      }
+      throw new Error(message);
+    }
+    if (handoffChat !== "new") return {};
+    const handle = (run.json as { result?: { message?: { to_handle?: unknown } } } | undefined)
+      ?.result?.message?.to_handle;
+    const id = typeof handle === "string" ? ORCA_SESSION_HANDLE_RE.exec(handle)?.[1] : undefined;
+    if (!id) return {};
+    return (await confirmChat(id).catch(() => false)) ? { chatId: id } : {};
+  };
+}
+
+/** `thread -> bot chat` for the bridge, kept as a 0600 JSON file replaced atomically. */
+export class ThreadChatMap {
+  public readonly path: string;
+  private readonly threads = new Map<string, string>();
+
+  constructor(path: string) {
+    this.path = path;
+    let text: string;
+    try { text = readFileSync(path, "utf8"); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    let data: unknown;
+    try { data = JSON.parse(text); } catch { throw new Error(`${path} is not valid JSON; fix or remove it`); }
+    const threads = (data as { threads?: unknown })?.threads;
+    if (!threads || typeof threads !== "object" || Array.isArray(threads)) throw new Error(`${path} has no "threads" map`);
+    for (const [thread, chat] of Object.entries(threads)) {
+      if (SAFE_ID_RE.test(thread) && typeof chat === "string" && chat && chat !== "new") this.threads.set(thread, chat);
+    }
+  }
+
+  public get(thread: string): string | undefined { return this.threads.get(thread); }
+
+  public set(thread: string, chat: string): void { this.threads.set(thread, chat); this.save(); }
+
+  public delete(thread: string): void { if (this.threads.delete(thread)) this.save(); }
+
+  private save(): void {
+    mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
+    const tmp = `${this.path}.tmp-${process.pid}`;
+    const threads = Object.fromEntries([...this.threads].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+    writeFileSync(tmp, `${JSON.stringify({ version: 1, threads }, null, 2)}\n`, { mode: 0o600, flush: true });
+    renameSync(tmp, this.path);
+  }
 }
 
 export interface OrcaBridgeOptions {
@@ -1493,6 +1771,18 @@ export interface OrcaBridgeOptions {
   dedupeFile?: string;
   /** Forward `done` frames as `status` information (default true). */
   forwardDone?: boolean;
+  /**
+   * `meta.kind`s that are only logged and checkpointed, never delivered (default `ping`,
+   * `ack-request`): a frame of that kind, or an automatic reply with that `meta.auto` and no explicit kind. Pass `[]` to deliver everything.
+   */
+  quietKinds?: string[];
+  /**
+   * Handoff chat: `"thread"` (default) keeps one bot chat per botbus thread, opening it with
+   * `new` and reusing its ID afterwards; `"new"`, an ID, or `""` (Home Chat) is passed as is.
+   */
+  chat?: string;
+  /** Where the `thread -> chat` map is kept (default `cursors/<peer>-orca-bridge.chats.json`). */
+  chatMapFile?: string;
   replyHint?: Partial<ReplyHint>;
   once?: boolean;
   signal?: AbortSignal;
@@ -1502,6 +1792,7 @@ export interface OrcaBridgeOptions {
 }
 
 const DEDUPE_KEEP = 1000;
+export const DEFAULT_QUIET_KINDS = ["ping", "ack-request"];
 
 function loadDedupe(path: string): Set<string> {
   let lines: string[] = [];
@@ -1525,6 +1816,11 @@ export async function runOrcaBridge(opts: OrcaBridgeOptions): Promise<{ handled:
   mkdirSync(dirname(dedupeFile), { recursive: true, mode: 0o700 });
   const delivered = loadDedupe(dedupeFile);
   const forwardDone = opts.forwardDone ?? true;
+  const quietKinds = new Set((opts.quietKinds ?? DEFAULT_QUIET_KINDS).map((kind) => checkMessageKind(kind)));
+  const chatMode = opts.chat ?? "thread";
+  const chats = chatMode === "thread"
+    ? new ThreadChatMap(opts.chatMapFile ?? join(config.home, "cursors", `${config.peer}-orca-bridge.chats.json`))
+    : undefined;
   const log = opts.log ?? (() => {});
   const hint: ReplyHint = {
     script: opts.replyHint?.script ?? resolve(import.meta.filename ?? process.argv[1] ?? "botbus.ts"),
@@ -1532,6 +1828,46 @@ export async function runOrcaBridge(opts: OrcaBridgeOptions): Promise<{ handled:
     tokenFile: opts.replyHint?.tokenFile ?? config.tokenFile,
     peer: config.peer,
   };
+  function quietKind(frame: Frame): string | undefined {
+    const kind = frame.meta.kind;
+    if (typeof kind === "string") return quietKinds.has(kind) ? kind : undefined;
+    const auto = frame.meta.auto;
+    if (frame.parent !== null && (frame.op === "done" || frame.op === "send") &&
+        typeof auto === "string" && quietKinds.has(auto)) return auto;
+    return undefined;
+  }
+
+  function logChatSaveError(thread: string, error: unknown): void {
+    log(`thread ${thread}: could not save the chat map: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  async function deliverHandoff(delivery: OrcaDelivery, thread: string): Promise<void> {
+    if (!chats) {
+      await opts.deliver(delivery, { chat: chatMode });
+      return;
+    }
+    const known = chats.get(thread);
+    if (known) {
+      try {
+        await opts.deliver(delivery, { chat: known });
+        return;
+      } catch (error) {
+        if (!(error instanceof OrcaChatGoneError)) throw error;
+        try { chats.delete(thread); } catch (error) { logChatSaveError(thread, error); }
+        log(`thread ${thread}: chat ${known} is gone; opening a new one`);
+      }
+    }
+    const result = await opts.deliver(delivery, { chat: "new" });
+    if (result?.chatId) {
+      try {
+        chats.set(thread, result.chatId);
+        log(`thread ${thread} -> chat ${result.chatId}`);
+      } catch (error) {
+        logChatSaveError(thread, error);
+      }
+    } else {
+      log(`thread ${thread}: orca did not report the new chat; the next handoff opens another`);
+    }
+  }
   return consumeFrames({
     config, cursorFile, once: opts.once, signal: opts.signal, log,
     connectWaitMs: opts.connectWaitMs, retryDelayMs: opts.retryDelayMs,
@@ -1542,7 +1878,14 @@ export async function runOrcaBridge(opts: OrcaBridgeOptions): Promise<{ handled:
         log(`skip ${frame.id}: already delivered`);
         return;
       }
-      await opts.deliver(formatOrcaDelivery(frame, hint));
+      const quiet = quietKind(frame);
+      if (quiet !== undefined) {
+        log(`quiet ${frame.op} ${frame.id} from ${frame.from} [${frame.thread}] (kind ${quiet}, seq ${String(frame.meta.seq)}): not delivered`);
+        return;
+      }
+      const delivery = formatOrcaDelivery(frame, hint);
+      if (delivery.type === "handoff") await deliverHandoff(delivery, frame.thread);
+      else await opts.deliver(delivery);
       delivered.add(frame.id);
       appendFileSync(dedupeFile, `${frame.id}\n`, { mode: 0o600, flush: true });
       log(`delivered ${frame.op} ${frame.id} from ${frame.from} (seq ${String(frame.meta.seq)})`);
@@ -2108,6 +2451,7 @@ async function cliOrcaBridge(args: string[]): Promise<number> {
     bot: { type: "string" }, chat: { type: "string" }, "orca-bin": { type: "string" },
     "orca-from": { type: "string" }, "cursor-file": { type: "string" }, "dedupe-file": { type: "string" },
     "no-done": { type: "boolean" }, once: { type: "boolean" }, "reply-token-file": { type: "string" },
+    "quiet-kinds": { type: "string" }, "chat-map-file": { type: "string" },
   });
   const env = process.env;
   const config = resolvePeerConfig({ ...values, peer: values.peer ?? env.BOTBUS_PEER ?? "orca" });
@@ -2118,16 +2462,21 @@ async function cliOrcaBridge(args: string[]): Promise<number> {
     throw new Error("orca needs a sender terminal: run the bridge inside an Orca terminal (ORCA_TERMINAL_HANDLE) " +
       "or pass --orca-from/BOTBUS_ORCA_FROM with that terminal's handle");
   }
+  const chat = values.chat ?? env.BOTBUS_ORCA_CHAT ?? "thread";
+  const quietText = values["quiet-kinds"] ?? env.BOTBUS_ORCA_QUIET_KINDS;
+  const quietKinds = quietText === undefined ? DEFAULT_QUIET_KINDS
+    : quietText.split(",").map((kind) => kind.trim()).filter(Boolean).map((kind) => checkMessageKind(kind));
   const log = stderrLog("orca-bridge");
-  log(`relaying ${config.peer} frames from ${config.endpoint} to bot:${bot}`);
+  log(`relaying ${config.peer} frames from ${config.endpoint} to bot:${bot} (chat: ${chat === "thread" ? "one per thread" : chat || "Home"}; ` +
+    `quiet kinds: ${quietKinds.join(",") || "none"})`);
   await runOrcaBridge({
-    config, once: values.once, log, signal: abortOnSignals(), forwardDone: !values["no-done"],
+    config, once: values.once, log, signal: abortOnSignals(), forwardDone: !values["no-done"], quietKinds,
+    chat: chat === "thread" ? undefined : chat,
+    chatMapFile: values["chat-map-file"] && resolve(values["chat-map-file"]),
     cursorFile: values["cursor-file"] && resolve(values["cursor-file"]),
     dedupeFile: values["dedupe-file"] && resolve(values["dedupe-file"]),
     replyHint: { tokenFile: values["reply-token-file"] ?? config.tokenFile },
-    deliver: orcaCliDeliver({
-      bot, from, chat: values.chat ?? env.BOTBUS_ORCA_CHAT, bin: values["orca-bin"] ?? env.BOTBUS_ORCA_BIN,
-    }),
+    deliver: orcaCliDeliver({ bot, from, bin: values["orca-bin"] ?? env.BOTBUS_ORCA_BIN }),
   });
   return 0;
 }
@@ -2335,7 +2684,8 @@ const USAGE = `Usage: node botbus.ts <command>
   pull [--once] [--no-advance] [--exec CMD] [--cursor-file PATH]
   auto --rules rules.json [--check] [--cursor-file PATH] [--replied-file PATH]
   ack <seq> [--cursor-file PATH]
-  orca-bridge --bot <name> [--chat new|<id>] [--orca-from HANDLE] [--orca-bin PATH] [--no-done] [--once]
+  orca-bridge --bot <name> [--chat thread|new|<id>] [--quiet-kinds a,b] [--orca-from HANDLE] [--orca-bin PATH]
+              [--no-done] [--once] [--chat-map-file PATH]
   forward --listen 127.0.0.1:PORT --to <tailnet-ip>:PORT [--socks5 HOST:PORT | --http-proxy HOST:PORT |
           --connect-cmd CMD | --tailscale PATH [--tailscale-socket PATH]]
 Peer commands read BOTBUS_PEER (or --peer), BOTBUS_ENDPOINT (or --endpoint; default: the Unix socket
