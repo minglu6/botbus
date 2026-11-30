@@ -97,7 +97,8 @@ test("rules parsing is strict: unknown fields, variables, braces, duplicates and
   bad({ ...base, rules: [{ kind: "ping", reply: "a { b" }] }, /braces only as \{variable\}/);
   bad({ ...base, rules: [{ kind: "ping", reply: "x" }, { kind: "ping", reply: "y" }] }, /duplicate kind/);
   bad({ ...base, rules: [{ kind: "Ping", reply: "x" }] }, /\[a-z0-9._-\]/);
-  bad({ ...base, rules: [{ kind: "approval", reply: "x" }] }, /reserved/);
+  bad({ ...base, rules: [{ kind: "circuit_breaker", reply: "x" }] }, /reserved/);
+  assert.equal(parseAutoRules(JSON.stringify({ ...base, rules: [{ kind: "approval", reply: "x" }] })).rules[0].kind, "approval");
   bad({ ...base, rules: [{ kind: "ping", reply: "x", ops: ["done"] }] }, /"ops"/);
   bad({ ...base, autoAckDone: "yes" }, /autoAckDone/);
   assert.throws(() => parseAutoRules("not json"), /not valid JSON/);
@@ -271,7 +272,7 @@ test("CLI: send --kind feeds auto; auto prints only unmatched frames and never t
   const work = await run(["send", "--to", "muse", "--thread", "c", "--body", "real task"], orca);
   assert.equal(work.code, 0, work.stderr);
 
-  for (const kind of ["Ping", "a b", "x".repeat(65), "approval"]) {
+  for (const kind of ["Ping", "a b", "x".repeat(65), "circuit_breaker"]) {
     const bad = await run(["send", "--to", "muse", "--kind", kind, "--body", "x"], orca);
     assert.equal(bad.code, 1, kind);
   }
@@ -661,14 +662,9 @@ test("withdrawing the newest coalesced task does not bring back the one it repla
   assert.equal(f.bus.dag.withdrawalOf(older.id), undefined);
 });
 
-test("a high-risk or redirected cancel is refused, and an approval request cannot be withdrawn", async (t) => {
+test("a cancel the anti-loop guard would redirect is refused, and a circuit-breaker request cannot be withdrawn", async (t) => {
   const f = await cancelFixture(t);
   const target = await f.task("orca");
-  const risky = await peerSend(f.config("orca"), { to: "muse", thread: "x", parent: target.id, kind: "cancel", risk: "high", body: "x" });
-  assert.equal(risky.status, "rejected");
-  assert.match(risky.error ?? "", /cannot be high risk/);
-  const humanRisky = await peerSend(f.config("human"), { to: "muse", thread: "x", kind: "cancel", risk: "high", body: "x" });
-  assert.match(humanRisky.error ?? "", /cannot be high risk/, "not even from the operator");
 
   // A bot chain deep enough for the anti-loop guard: the cancel is refused instead of escalated.
   const c1 = await f.cancel("orca", target.id);
@@ -677,16 +673,21 @@ test("a high-risk or redirected cancel is refused, and an approval request canno
   assert.match(deep.error ?? "", /cannot be redirected \(.*\); it is only for plain, shallow requests/);
   assert.equal(f.bus.dag.getFrame(deep.id), undefined, "nothing was stored or escalated");
 
-  // A high-risk task becomes an approval ask to human; that ask cannot be withdrawn.
-  const held = await peerSend(f.config("orca"), { to: "muse", thread: "h", risk: "high", body: "dangerous" });
-  assert.equal(held.status, "held");
-  const ask = f.stored(held.id);
-  assert.ok(ask.meta.pendingApproval);
-  const askCancel = await f.post("orca", { to: "human", thread: "h", parent: ask.id, kind: "cancel", body: "x" });
-  const refused = await peerSend(f.config("human"), { op: "done", to: "orca", thread: "h", parent: askCancel.id, body: "x",
-    meta: { withdraws: ask.id } });
+  const root = await f.post("human", { to: "orca", thread: "loop", body: "start" });
+  const h1 = await f.post("orca", { to: "muse", thread: "loop", parent: root.id, body: "a" });
+  const h2 = await f.post("muse", { to: "orca", thread: "loop", parent: h1.id, body: "b" });
+  const escalated = await peerSend(f.config("orca"), { to: "muse", thread: "loop", parent: h2.id, body: "c" });
+  assert.equal(escalated.status, "escalated");
+  const ask = f.stored(escalated.id);
+  assert.equal(ask.op, "ask");
+  assert.equal(ask.to, "human");
+  assert.equal(ask.meta.kind, "circuit_breaker");
+  const askCancel = await f.post("orca", { to: "human", thread: "loop", parent: ask.id, kind: "cancel", body: "x" });
+  const refused = await peerSend(f.config("human"), {
+    op: "done", to: "orca", thread: "loop", parent: askCancel.id, body: "x", meta: { withdraws: ask.id },
+  });
   assert.equal(refused.status, "rejected");
-  assert.match(refused.error ?? "", /approval or circuit-breaker request cannot be withdrawn/);
+  assert.match(refused.error ?? "", /circuit-breaker request cannot be withdrawn/);
   assert.equal(f.bus.dag.withdrawalOf(ask.id), undefined);
 });
 

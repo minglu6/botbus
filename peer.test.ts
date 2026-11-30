@@ -65,7 +65,7 @@ function lines(text: string): Frame[] {
   return text.split("\n").filter(Boolean).map((line) => JSON.parse(line) as Frame);
 }
 
-test("kernel listens on every endpoint; submit reports committed, held, not_appended and rejected", async (t) => {
+test("kernel listens on every endpoint; submit reports committed, not_appended and rejected", async (t) => {
   const f = await fixture(t);
   const viaTcp = await BotBusClient.connect("orca", f.tcp, { token: f.peerTokens.orca });
   t.after(() => viaTcp.close());
@@ -75,11 +75,8 @@ test("kernel listens on every endpoint; submit reports committed, held, not_appe
   const root = createFrame({ from: "human", to: "orca", op: "send", thread: "w", body: "root" });
   assert.deepEqual(await viaSocket.submit(root), { status: "committed", id: root.id, seq: "1", op: "send", to: "orca" });
 
-  const risky = createFrame({ from: "orca", to: "muse", op: "send", thread: "w", parent: root.id, meta: { risk: "high" } });
-  const held = await viaTcp.submit(risky);
-  assert.equal(held.status, "held");
-  assert.equal(held.op, "ask");
-  assert.equal(held.to, "human");
+  const task = createFrame({ from: "orca", to: "muse", op: "send", thread: "w", parent: root.id, meta: { risk: "high" } });
+  assert.deepEqual(await viaTcp.submit(task), { status: "committed", id: task.id, seq: "2", op: "send", to: "muse" });
 
   const keyed = createFrame({ from: "orca", to: "human", op: "send", thread: "w", meta: { idempotencyKey: "k" } });
   assert.equal((await viaTcp.submit(keyed)).status, "committed");

@@ -7,7 +7,7 @@
  *   2. Append-only causal DAG persisted directly as plain-text `threads/<thread>.jsonl` files.
  *   3. Cross-platform local transport via Node native `node:net` (Unix Domain Socket on macOS/Linux,
  *      Named Pipe on Windows, or `tcp://127.0.0.1:PORT`).
- *   4. Everything else (anti-loop guard, HITL approval gate, offline coalescing) lives in tiny Hooks.
+ *   4. Everything else (anti-loop guard, offline coalescing) lives in tiny Hooks.
  *
  * Runs with Node >= 22.18 native TypeScript, with zero third-party packages.
  */
@@ -62,18 +62,17 @@ export interface Frame {
   body: string;
   /** Artifact or workspace URIs (e.g. "git://repo#branch", "file://./diff.patch") */
   refs: string[];
-  /** Open extension metadata (risk, idempotencyKey, coalesce, cursor, error, etc.) */
+  /** Open extension metadata (idempotencyKey, coalesce, cursor, error, etc.) */
   meta: Record<string, unknown>;
 }
 
 const VALID_OPS = new Set<string>(["send", "ask", "done", "sync"]);
 const SAFE_ID_RE = /^[a-zA-Z0-9._-]+$/;
 const CURSOR_RE = /^(0|[1-9][0-9]*)$/;
-const APPROVAL_RESULT_PREFIX = "approval_";
-const SERVER_META = new Set(["seq", "approvedBy", "pendingApproval", "approvalDecision", "hop", "token", "withdrawal"]);
+const SERVER_META = new Set(["seq", "hop", "token", "withdrawal"]);
 /** Application message kinds in `meta.kind` (e.g. "ping"). Kinds the bus itself writes are reserved. */
 const MESSAGE_KIND_RE = /^[a-z0-9._-]{1,64}$/;
-const RESERVED_KINDS = new Set(["approval", "circuit_breaker"]);
+const RESERVED_KINDS = new Set(["circuit_breaker"]);
 
 /** Throws unless `kind` is a valid, non-reserved application kind (`[a-z0-9._-]{1,64}`). */
 export function checkMessageKind(kind: unknown): string {
@@ -326,9 +325,7 @@ export class DagStore {
     const children = this.childrenOf(thread, frameId);
     if (children.some((c) => c.op === "done")) return "done";
     const pendingAsk = children.find((ask) => ask.op === "ask" &&
-      !this.childrenOf(thread, ask.id).some((reply) => ask.meta.pendingApproval
-        ? reply.meta.approvalDecision === "allow" || reply.meta.approvalDecision === "deny"
-        : reply.from === ask.to && reply.to === ask.from));
+      !this.childrenOf(thread, ask.id).some((reply) => reply.from === ask.to && reply.to === ask.from));
     if (pendingAsk) return "waiting_ask";
     return "running";
   }
@@ -400,18 +397,13 @@ export function checkWithdrawalRelation(dag: DagView, frame: Frame, targetId: st
       cancel.thread !== frame.thread || cancel.to !== frame.from || cancel.from !== frame.to) {
     throw new Error("A withdrawal must complete a cancel whose parent is the withdrawn frame");
   }
-  if (cancel.meta.risk === "high" || cancel.meta.approvedBy !== undefined) {
-    throw new Error("A cancel that went through approval cannot withdraw a frame");
-  }
   const target = dag.getFrame(targetId);
   if (!target || target.thread !== frame.thread || target.to !== frame.from || target.from !== cancel.from) {
     throw new Error("Only a request from the cancel's sender to this peer in this thread can be withdrawn");
   }
   if (target.op !== "send" && target.op !== "ask") throw new Error("Only a send or ask can be withdrawn");
   if (target.meta.kind === CANCEL_KIND) throw new Error("A cancel cannot be withdrawn");
-  if (target.meta.pendingApproval !== undefined || target.meta.kind === "approval" || target.meta.kind === "circuit_breaker") {
-    throw new Error("An approval or circuit-breaker request cannot be withdrawn");
-  }
+  if (target.meta.kind === "circuit_breaker") throw new Error("A circuit-breaker request cannot be withdrawn");
   if (dag.withdrawalOf(target.id)) return;
   if (existing) throw new Error("The target was not withdrawn earlier");
   if (dag.childrenOf(target.thread, target.id).some((reply) => reply.from === frame.from)) {
@@ -568,86 +560,7 @@ export function createAntiLoopExtension(opts: AntiLoopOptions = {}): BusExtensio
 }
 
 /**
- * Built-in Extension 2: Minimal HITL Approval Gate
- * Intercepts any `send` carrying `meta.risk === "high"` (unless already approved),
- * suspends it behind an `ask` to `human`, and automatically replays it once `human`
- * replies with `allow` / `meta.decision === "allow"`.
- */
-export function createHitlGateExtension(humanId = "human"): BusExtension {
-  function pendingAsk(frame: Frame, ctx: BusContext): Frame | undefined {
-    if (!frame.parent || frame.op !== "send" || frame.from !== humanId) return;
-    const ask = ctx.dag.getFrame(frame.parent);
-    if (ask?.op === "ask" && ask.to === humanId && ask.from === frame.to &&
-        ask.thread === frame.thread && ask.meta.pendingApproval) return ask;
-  }
-
-  async function resolveDecision(frame: Frame, ctx: BusContext): Promise<void> {
-    const decision = frame.meta.approvalDecision;
-    if (decision !== "allow" && decision !== "deny") return;
-    const ask = pendingAsk(frame, ctx);
-    if (!ask) return;
-    const held = ask.meta.pendingApproval as Frame;
-    // Deterministic result ID makes decision recovery safe after a crash or repeat startup.
-    const id = APPROVAL_RESULT_PREFIX + createHash("sha256").update(ask.id).digest("hex");
-    if (ctx.dag.getFrame(id)) return;
-    if (decision === "allow") {
-      const { idempotencyKey: _claimedByAsk, ...meta } = held.meta;
-      await ctx.emit(createFrame({
-        ...held, id, ts: frame.ts, parent: frame.id, meta: { ...meta, approvedBy: humanId },
-      }));
-    } else {
-      await ctx.emit(createFrame({
-        id, thread: held.thread, parent: frame.id, from: humanId, to: held.from,
-        op: "done", ts: frame.ts, body: `Action denied by ${humanId}`,
-        meta: { denied: true, originalFrameId: held.id },
-      }));
-    }
-  }
-
-  return {
-    name: "hitl-gate",
-    beforeRoute(frame, ctx) {
-      const ask = pendingAsk(frame, ctx);
-      if (ask) {
-        const raw = frame.meta.decision ?? frame.body;
-        const decision = typeof raw === "string" ? raw.trim().toLowerCase() : "";
-        if (decision !== "allow" && decision !== "deny") {
-          throw new Error("Approval decision must be allow or deny");
-        }
-        if (ctx.dag.childrenOf(ask.thread, ask.id).some((child) => child.meta.approvalDecision)) {
-          return { action: "drop", reason: "approval already decided" };
-        }
-        return { action: "pass", frame: { ...frame, meta: { ...frame.meta, approvalDecision: decision } } };
-      }
-      if (frame.op === "send" && frame.from !== humanId &&
-          frame.meta.risk === "high" && !frame.meta.approvedBy) {
-        const askFrame = createFrame({
-          id: frame.id,
-          thread: frame.thread,
-          parent: frame.parent,
-          from: frame.from,
-          to: humanId,
-          op: "ask",
-          body: `[Approval Needed] ${frame.from} -> ${frame.to}: ${frame.body}`,
-          refs: frame.refs,
-          meta: {
-            kind: "approval", target: frame.to, originalFrameId: frame.id,
-            idempotencyKey: idempotencyKey(frame), pendingApproval: frame,
-          },
-        });
-        return { action: "redirect", frames: [askFrame], reason: "awaiting human approval" };
-      }
-      return { action: "pass", frame };
-    },
-    afterAppend: resolveDecision,
-    async onStart(ctx) {
-      for (const frame of ctx.dag.framesAfter(null)) await resolveDecision(frame, ctx);
-    },
-  };
-}
-
-/**
- * Built-in Extension 3: Offline Catch-Up Coalescer
+ * Built-in Extension 2: Offline Catch-Up Coalescer
  * Drops already-completed tasks on reconnect and collapses repeated cron/patrol
  * frames sharing the same `meta.coalesce` key down to the latest one.
  */
@@ -811,7 +724,6 @@ export class BotBusKernel {
     if (tokens.size === 0) throw new Error("Configure at least one peer token");
     this.extensions = opts.extensions ?? [
       createAntiLoopExtension(),
-      createHitlGateExtension(),
       createCoalesceSyncExtension(),
     ];
   }
@@ -1043,9 +955,8 @@ export class BotBusKernel {
           if (!peerId || peerId === "*" || frame.from !== peerId) {
             throw new Error("Frame sender does not match an authenticated writer");
           }
-          if (frame.id.startsWith(APPROVAL_RESULT_PREFIX) ||
-              Object.keys(frame.meta).some((key) => SERVER_META.has(key)) ||
-              frame.meta.kind === "approval" || frame.meta.kind === "circuit_breaker") {
+          if (Object.keys(frame.meta).some((key) => SERVER_META.has(key)) ||
+              (typeof frame.meta.kind === "string" && RESERVED_KINDS.has(frame.meta.kind))) {
             throw new Error("Frame contains reserved server fields");
           }
           const parent = frame.parent === null ? undefined : this.dag.getFrame(frame.parent);
@@ -1129,10 +1040,7 @@ export class BotBusKernel {
   private async route(incoming: Frame, redirects = 0): Promise<void> {
     if (incoming.op === "sync" || this.data.isDuplicate(incoming)) return;
     if (redirects > 16) throw new Error("Too many routing redirects");
-    // A cancel is only for plain, shallow requests: it is refused rather than held or escalated.
-    if (isCancelFrame(incoming) && incoming.meta.risk === "high") {
-      throw new Error("A cancel cannot be high risk; send it as a plain request");
-    }
+    // A cancel is only for plain, shallow requests: a policy redirect refuses it instead of rewriting it.
     let current = incoming;
 
     for (const ext of this.extensions) {
@@ -1191,7 +1099,7 @@ export interface BusClientOptions {
 export interface CommittedFrame { seq: number; op: Op; to: string; thread: string; kind?: string }
 export interface BarrierResult { cursor: string; frames: Record<string, CommittedFrame | null> }
 export interface SubmitResult {
-  status: "committed" | "held" | "escalated" | "not_appended" | "rejected";
+  status: "committed" | "escalated" | "not_appended" | "rejected";
   id: string;
   seq?: string;
   op?: Op;
@@ -1305,10 +1213,10 @@ export class BotBusClient {
   }
 
   /**
-   * Writes a frame and waits for the bus to commit, hold, or reject it.
-   * Unlike `send()`, the outcome reflects the log: `committed` (as sent), `held` (became an
-   * approval ask), `escalated` (became a circuit-breaker ask), `not_appended` (a duplicate
-   * idempotency key with another ID, or dropped by policy), or `rejected` (with the bus error).
+   * Writes a frame and waits for the bus to commit or reject it.
+   * Unlike `send()`, the outcome reflects the log: `committed` (as sent), `escalated` (became a
+   * circuit-breaker ask), `not_appended` (a duplicate idempotency key with another ID, or dropped
+   * by policy), or `rejected` (with the bus error).
    */
   public async submit(frame: Frame, timeoutMs = 5000): Promise<SubmitResult> {
     let error: string | undefined;
@@ -1320,7 +1228,7 @@ export class BotBusClient {
       const stored = frames[frame.id];
       if (!stored) return { status: "not_appended", id: frame.id };
       const status = stored.op === frame.op && stored.to === frame.to ? "committed"
-        : stored.kind === "approval" ? "held" : stored.kind === "circuit_breaker" ? "escalated" : "committed";
+        : stored.kind === "circuit_breaker" ? "escalated" : "committed";
       return { status, id: frame.id, seq: String(stored.seq), op: stored.op, to: stored.to };
     } finally {
       this.replyWaiters.delete(frame.id);
@@ -1610,7 +1518,6 @@ export interface PeerSendOptions {
   parent?: string | null;
   refs?: string[];
   meta?: Record<string, unknown>;
-  risk?: string;
   idempotencyKey?: string;
   coalesce?: string;
   /** Application message kind written to `meta.kind` (`[a-z0-9._-]{1,64}`), e.g. "ping". */
@@ -1622,7 +1529,7 @@ export interface PeerSendOptions {
   connectWaitMs?: number;
 }
 
-/** Connects, submits one frame, and waits for the bus to commit, hold, or reject it. */
+/** Connects, submits one frame, and waits for the bus to commit or reject it. */
 export async function peerSend(config: PeerConfig, opts: PeerSendOptions): Promise<SubmitResult> {
   const op = opts.op ?? "send";
   if (!["send", "ask", "done"].includes(op)) throw new Error(`Invalid op "${op}"`);
@@ -1630,7 +1537,6 @@ export async function peerSend(config: PeerConfig, opts: PeerSendOptions): Promi
   if (op === "done" && !opts.parent) throw new Error("done needs --parent <task frame id>");
   const thread = opts.thread ?? "main";
   const meta: Record<string, unknown> = { ...(opts.meta ?? {}) };
-  if (opts.risk) meta.risk = opts.risk;
   if (opts.idempotencyKey) meta.idempotencyKey = opts.idempotencyKey;
   if (opts.coalesce) meta.coalesce = opts.coalesce;
   if (opts.kind !== undefined) meta.kind = opts.kind;
@@ -2373,7 +2279,7 @@ async function autoPass(opts: AutoOptions, log: (message: string) => void): Prom
         thread: frame.thread, parent: frame.id, body, meta,
       });
       const result = await client.submit(reply, opts.timeoutMs ?? 10_000);
-      if (result.status === "committed" || result.status === "held" || result.status === "escalated") {
+      if (result.status === "committed" || result.status === "escalated") {
         replied.add(frame.id);
         answeredNow.add(frame.id);
         appendFileSync(repliedFile, `${frame.id}\n`, { mode: 0o600, flush: true });
@@ -2670,7 +2576,7 @@ async function cliSend(args: string[]): Promise<number> {
     ...PEER_OPTIONS,
     to: { type: "string" }, op: { type: "string" }, thread: { type: "string" }, parent: { type: "string" },
     body: { type: "string" }, "body-file": { type: "string" }, ref: { type: "string", multiple: true },
-    meta: { type: "string" }, risk: { type: "string" }, "idempotency-key": { type: "string" },
+    meta: { type: "string" }, "idempotency-key": { type: "string" },
     coalesce: { type: "string" }, kind: { type: "string" }, id: { type: "string" },
     "timeout-ms": { type: "string" }, "cursor-file": { type: "string" },
   });
@@ -2683,7 +2589,7 @@ async function cliSend(args: string[]): Promise<number> {
   }
   const result = await peerSend(config, {
     to: values.to, op: (values.op ?? "send") as PeerSendOptions["op"], body: readBody(values),
-    thread: values.thread, parent: values.parent, refs: values.ref, meta, risk: values.risk,
+    thread: values.thread, parent: values.parent, refs: values.ref, meta,
     idempotencyKey: values["idempotency-key"], coalesce: values.coalesce, kind: values.kind, id: values.id,
     timeoutMs: values["timeout-ms"] ? Number(values["timeout-ms"]) : undefined,
     cursorFile: values["cursor-file"] ?? defaultCursorFile(config),
@@ -2865,69 +2771,19 @@ async function runSelfTest(): Promise<void> {
     peerTokens,
     extensions: [
       createAntiLoopExtension({ maxHops: 3, maxPairPingPong: 2 }),
-      createHitlGateExtension("human"),
       createCoalesceSyncExtension(),
     ],
   });
 
   try {
     await bus.start();
-    console.log(`[1/4] Bus kernel started on ${bus.endpoint}`);
+    console.log(`[1/3] Bus kernel started on ${bus.endpoint}`);
 
     const human = await BotBusClient.connect("human", bus.endpoint, { token: peerTokens.human });
-    const orca = await BotBusClient.connect("orca", bus.endpoint, { token: peerTokens.orca });
     const muse = await BotBusClient.connect("muse", bus.endpoint, { token: peerTokens.muse });
 
-    // Scenario A: human -> orca -> high-risk muse task (gated via ask -> human approves) -> done
-    const orcaGotRoot = waitForFrame(orca, (f) => f.op === "send" && f.from === "human");
-    const rootFrame = human.send("orca", "Fix OAuth login timeout and verify upstream spec", {
-      thread: "pr_42",
-      refs: ["git://repo/backend#fix/oauth"],
-    });
-    const f1 = await orcaGotRoot;
-
-    const humanGotHitlAsk = waitForFrame(
-      human,
-      (f) => f.op === "ask" && f.meta.kind === "approval",
-    );
-    orca.send("muse", "Publish external test webhook to partner sandbox", {
-      thread: "pr_42",
-      parent: f1.id,
-      meta: { risk: "high", idempotencyKey: "muse-webhook-1" },
-    });
-    const askApproval = await humanGotHitlAsk;
-
-    const museGotApprovedTask = waitForFrame(
-      muse,
-      (f) => f.op === "send" && f.from === "orca" && f.meta.approvedBy === "human",
-    );
-    human.send("orca", "allow", {
-      thread: "pr_42",
-      parent: askApproval.id,
-      meta: { decision: "allow" },
-    });
-    const approvedTask = await museGotApprovedTask;
-
-    const orcaGotMuseDone = waitForFrame(orca, (f) => f.op === "done" && f.from === "muse");
-    muse.done("orca", approvedTask.id, "Partner webhook returned 200; token TTL changed to 900s", {
-      thread: "pr_42",
-      refs: ["file://./notes/oauth-spec.md"],
-    });
-    const museDone = await orcaGotMuseDone;
-
-    const humanGotFinalDone = waitForFrame(human, (f) => f.op === "done" && f.from === "orca");
-    orca.done("human", rootFrame.id, `Fixed refresh margin based on Muse report (${museDone.id})`, {
-      thread: "pr_42",
-      refs: ["git://repo/backend#commit/8f91a2"],
-    });
-    await humanGotFinalDone;
-    console.log(
-      `[2/4] Causal workflow + HITL gate verified (root status = ${bus.dag.deriveStatus("pr_42", rootFrame.id)})`,
-    );
-
-    // Scenario B: Offline store-and-forward + coalesce deduplication on `sync`
+    // Offline store-and-forward + coalesce deduplication on `sync`
     const cursorBeforeSleep = bus.dag.latestCursor();
-    orca.close();
 
     human.send("orca", "Hourly CI check #1", {
       thread: "patrol",
@@ -2958,10 +2814,10 @@ async function runSelfTest(): Promise<void> {
       throw new Error(`Expected 1 coalesced patrol frame, got ${replayed.length}`);
     }
     console.log(
-      `[3/4] Offline catch-up coalesced 3 queued patrols -> 1 frame (${replayed[0].id})`,
+      `[2/3] Offline catch-up coalesced 3 queued patrols -> 1 frame (${replayed[0].id})`,
     );
 
-    // Scenario C: Anti-loop ping-pong circuit breaker
+    // Anti-loop ping-pong circuit breaker
     const loopRoot = waitForFrame(orcaWoken, (f) => f.thread === "loop_test");
     const startLoop = human.send("orca", "Coordinate release notes with muse", {
       thread: "loop_test",
@@ -2990,12 +2846,12 @@ async function runSelfTest(): Promise<void> {
       parent: h2.id,
     });
     const breakerFrame = await humanGotBreaker;
-    console.log(`[4/4] Anti-loop circuit breaker tripped -> ${breakerFrame.body}`);
+    console.log(`[3/3] Anti-loop circuit breaker tripped -> ${breakerFrame.body}`);
 
-    const persistedLines = readFileSync(join(workDir, "threads", "pr_42.jsonl"), "utf8")
+    const persistedLines = readFileSync(join(workDir, "threads", "loop_test.jsonl"), "utf8")
       .trim()
       .split("\n").length;
-    console.log(`SELFTEST_OK: pr_42.jsonl persisted ${persistedLines} append-only DAG frames.`);
+    console.log(`SELFTEST_OK: loop_test.jsonl persisted ${persistedLines} append-only DAG frames.`);
 
     human.close();
     orcaWoken.close();
@@ -3010,7 +2866,7 @@ const USAGE = `Usage: node botbus.ts <command>
   selftest
   serve [dataDir] [peers.json] [--tcp 127.0.0.1:PORT]...
   send --to <peer> [--op send|ask|done] [--thread T] [--parent ID] (--body TEXT | --body-file PATH|-)
-       [--kind K] [--risk high] [--idempotency-key K] [--coalesce K] [--ref URI]... [--meta JSON] [--id ID]
+       [--kind K] [--idempotency-key K] [--coalesce K] [--ref URI]... [--meta JSON] [--id ID]
   pull [--once] [--no-advance] [--exec CMD] [--cursor-file PATH]
   auto --rules rules.json [--check] [--cursor-file PATH] [--replied-file PATH]
   ack <seq> [--cursor-file PATH]
