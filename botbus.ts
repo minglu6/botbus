@@ -16,9 +16,12 @@ import { spawn } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   appendFileSync,
+  closeSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -590,7 +593,42 @@ export interface BusServerOptions {
   log?: (message: string) => void;
 }
 
-const LOCK_PID_RE = /^[1-9][0-9]{0,9}\n?$/;
+const BOOT_ID_RE = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const LOCK_RE = /^([1-9][0-9]{0,9})(?: ([a-f0-9-]+) ([0-9]+))?\n?$/;
+
+function procText(path: string): string | undefined {
+  if (process.platform !== "linux") return undefined;
+  try { return readFileSync(path, "utf8"); } catch { return undefined; }
+}
+
+function processStartTime(pid: number): string | undefined {
+  const stat = procText(`/proc/${pid}/stat`);
+  if (!stat) return undefined;
+  // The parenthesized command can contain spaces and parentheses. Field 3 follows its last ')'.
+  const time = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/)[19];
+  return time && /^[0-9]+$/.test(time) ? time : undefined;
+}
+
+interface LockSnapshot { text: string; dev: bigint; ino: bigint }
+
+function readLock(path: string): LockSnapshot | undefined {
+  let fd: number;
+  try { fd = openSync(path, "r"); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  try {
+    const { dev, ino } = fstatSync(fd, { bigint: true });
+    return { dev, ino, text: readFileSync(fd, "utf8") };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function lockMatches(path: string, expected: LockSnapshot): boolean {
+  const current = readLock(path);
+  return current?.dev === expected.dev && current.ino === expected.ino && current.text === expected.text;
+}
 
 /** Whether a process with this ID exists. EPERM means it exists but belongs to someone else. */
 function processAlive(pid: number): boolean {
@@ -731,9 +769,9 @@ export class BotBusKernel {
     return this.closing ??= this.shutdown();
   }
 
-  private tryCreateLock(): boolean {
+  private tryCreateLock(record: string): boolean {
     try {
-      writeFileSync(this.lockPath, `${process.pid}\n`, { mode: 0o600, flag: "wx" });
+      writeFileSync(this.lockPath, record, { mode: 0o600, flag: "wx" });
       this.lockHeld = true;
       return true;
     } catch (error) {
@@ -742,18 +780,14 @@ export class BotBusKernel {
     }
   }
 
-  /** The PID in an existing lock, or an error naming what to check when it holds anything else. */
-  private lockOwner(): number | undefined {
-    let text: string;
-    try { text = readFileSync(this.lockPath, "utf8"); } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-      throw error;
-    }
-    if (!LOCK_PID_RE.test(text) || Number(text) > 0x7fffffff) {
+  private lockOwner(lock: LockSnapshot): { pid: number; bootId?: string; startTime?: string } {
+    const match = LOCK_RE.exec(lock.text);
+    const pid = Number(match?.[1]);
+    if (!match || pid > 0x7fffffff || (match[2] && !BOOT_ID_RE.test(match[2]))) {
       throw new Error(`${this.lockPath} does not hold a process ID, so botbus cannot tell whether a writer is ` +
         "running. Check that no botbus serve uses this directory, then remove the file and start again");
     }
-    return Number(text.trim());
+    return { pid, bootId: match[2], startTime: match[3] };
   }
 
   /**
@@ -762,36 +796,60 @@ export class BotBusKernel {
    * finds a fresh lock under the break lock refuses like any other.
    */
   private async acquireLock(): Promise<void> {
-    if (this.tryCreateLock()) return;
+    const bootId = BOOT_ID_RE.exec(procText("/proc/sys/kernel/random/boot_id")?.trim() ?? "")?.[0];
+    const startTime = processStartTime(process.pid);
+    const record = bootId && startTime
+      ? `${process.pid} ${bootId} ${startTime}\n`
+      : `${process.pid}\n`;
+    if (this.tryCreateLock(record)) return;
     const refuse = (pid: number) => new Error(
       `Another botbus writer (pid ${pid}) holds ${this.lockPath}; stop it first or use another data directory`);
-    const first = this.lockOwner();
-    if (first !== undefined && processAlive(first)) throw refuse(first);
+    const staleOwner = (lock: LockSnapshot): number => {
+      const owner = this.lockOwner(lock);
+      if (bootId && owner.bootId && bootId !== owner.bootId) return owner.pid;
+      if (owner.startTime) {
+        const current = processStartTime(owner.pid);
+        if (current && current !== owner.startTime) return owner.pid;
+      }
+      if (processAlive(owner.pid)) throw refuse(owner.pid);
+      return owner.pid;
+    };
+    const first = readLock(this.lockPath);
+    if (first) staleOwner(first);
     const breakPath = `${this.lockPath}.break`;
+    const breakRecord = `${process.pid} ${randomBytes(16).toString("hex")}\n`;
     try {
-      writeFileSync(breakPath, `${process.pid}\n`, { mode: 0o600, flag: "wx" });
+      writeFileSync(breakPath, breakRecord, { mode: 0o600, flag: "wx" });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       throw new Error(`${breakPath} exists: another botbus serve is clearing a stale lock. ` +
         "If none is starting, remove that file and start again");
     }
+    const recovery = readLock(breakPath);
+    if (recovery?.text !== breakRecord) throw new Error(`${breakPath} changed while starting; try again`);
     try {
       // Re-read under the break lock: another starter may have replaced the stale lock meanwhile.
-      const owner = this.lockOwner();
-      if (owner !== undefined) {
-        if (processAlive(owner)) throw refuse(owner);
-        await this.removeStaleSockets();
+      const lock = readLock(this.lockPath);
+      if (lock) {
+        const pid = staleOwner(lock);
+        const verifyLocks = () => {
+          if (!lockMatches(breakPath, recovery) || !lockMatches(this.lockPath, lock)) {
+            throw new Error("Writer lock changed during stale lock recovery; try again");
+          }
+        };
+        await this.removeStaleSockets(verifyLocks);
+        verifyLocks();
         unlinkSync(this.lockPath);
-        this.log(`removed stale ${this.lockPath} left by pid ${owner}, which is no longer running`);
+        this.log(`removed stale ${this.lockPath} left by pid ${pid}`);
       }
-      if (!this.tryCreateLock()) throw new Error(`${this.lockPath} was created by another writer while starting`);
+      if (!this.tryCreateLock(record)) throw new Error(`${this.lockPath} was created by another writer while starting`);
     } finally {
-      unlinkSync(breakPath);
+      if (lockMatches(breakPath, recovery)) unlinkSync(breakPath);
     }
   }
 
   /** After a stale lock: unlink a leftover Unix socket, only if it is a socket nobody listens on. */
-  private async removeStaleSockets(): Promise<void> {
+  private async removeStaleSockets(verifyLocks: () => void): Promise<void> {
     if (process.platform === "win32") return;
     for (const endpoint of this.endpoints) {
       if (endpoint.startsWith("tcp://")) continue;
@@ -809,6 +867,7 @@ export class BotBusKernel {
         if (!current.isSocket() || current.dev !== stat.dev || current.ino !== stat.ino) {
           throw new Error(`${endpoint} changed while checking it; try again`);
         }
+        verifyLocks();
         unlinkSync(endpoint);
         this.log(`removed stale socket ${endpoint}`);
       } catch (error) {
@@ -913,7 +972,7 @@ export class BotBusKernel {
    * A `sync` on an authenticated connection is a flush barrier. Frames from one connection are
    * routed in order, so every earlier frame has been committed, dropped, or answered with an error
    * by the time this reply is written. `meta.frames` reports the commit state of up to 64 IDs that
-   * this peer wrote. A lookup with `includeReceived` also covers frames addressed to that peer.
+   * this peer wrote (`null` when no frame with that ID from this peer is in the log).
    */
   private barrierReply(frame: Frame, peerId: string): Frame {
     const ids = Array.isArray(frame.meta.frames)
@@ -921,7 +980,7 @@ export class BotBusKernel {
     const frames: Record<string, unknown> = {};
     for (const id of ids) {
       const stored = this.dag.getFrame(id);
-      frames[id] = stored && (stored.from === peerId || (frame.meta.includeReceived === true && stored.to === peerId)) ? {
+      frames[id] = stored && stored.from === peerId ? {
         seq: stored.meta.seq, op: stored.op, to: stored.to, thread: stored.thread,
         ...(typeof stored.meta.kind === "string" ? { kind: stored.meta.kind } : {}),
       } : null;
@@ -1122,9 +1181,8 @@ export class BotBusClient {
    * Flush barrier: resolves once the bus has routed every frame this connection wrote before it.
    * `frames` maps each requested ID to its committed `{ seq, op, to, thread, kind? }`, or `null`.
    */
-  public async barrier(ids: string[] = [], timeoutMs = 5000, includeReceived = false): Promise<BarrierResult> {
-    const request = createFrame({ from: this.peerId, to: "*", op: "sync",
-      meta: { frames: ids, ...(includeReceived ? { includeReceived: true } : {}) } });
+  public async barrier(ids: string[] = [], timeoutMs = 5000): Promise<BarrierResult> {
+    const request = createFrame({ from: this.peerId, to: "*", op: "sync", meta: { frames: ids } });
     const reply = await this.request(request, timeoutMs, "barrier");
     if (reply.meta.error) throw new Error(reply.body);
     const frames = (reply.meta.frames ?? {}) as Record<string, CommittedFrame | null>;
@@ -1357,11 +1415,8 @@ export interface ConsumeOptions {
   once?: boolean;
   /** Checkpoint each frame after `handle` resolves (default true). `false` requires `once`. */
   advance?: boolean;
-  /**
-   * Throwing stops delivery at this frame; it is replayed on the next connection. `client` is the
-   * live connection, e.g. for a `barrier()` lookup of this peer's own frames.
-   */
-  handle(frame: Frame, client: BotBusClient): Promise<void>;
+  /** Throwing stops delivery at this frame; it is replayed on the next connection. */
+  handle(frame: Frame): Promise<void>;
   log?: (message: string) => void;
   signal?: AbortSignal;
   /** How long to keep retrying a connection attempt (default 15s with `once`, unbounded without). */
@@ -1406,7 +1461,7 @@ export async function consumeFrames(opts: ConsumeOptions): Promise<{ handled: nu
           if (frame.meta.error) log(`bus error: ${frame.body}`);
           continue;
         }
-        await opts.handle(frame, client);
+        await opts.handle(frame);
         if (advance) advanceCursorFile(cursorFile, frameCursor(frame));
         handled += 1;
         delay = baseDelay;
@@ -1718,7 +1773,7 @@ export interface OrcaBridgeOptions {
   forwardDone?: boolean;
   /**
    * `meta.kind`s that are only logged and checkpointed, never delivered (default `ping`,
-   * `ack-request`): a frame of that kind, or a `done`/`send` reply whose parent (looked up through the bus) has that kind. Pass `[]` to deliver everything.
+   * `ack-request`): a frame of that kind, or an automatic reply with that `meta.auto` and no explicit kind. Pass `[]` to deliver everything.
    */
   quietKinds?: string[];
   /**
@@ -1738,7 +1793,6 @@ export interface OrcaBridgeOptions {
 
 const DEDUPE_KEEP = 1000;
 export const DEFAULT_QUIET_KINDS = ["ping", "ack-request"];
-const KIND_CACHE_KEEP = 1000;
 
 function loadDedupe(path: string): Set<string> {
   let lines: string[] = [];
@@ -1774,24 +1828,17 @@ export async function runOrcaBridge(opts: OrcaBridgeOptions): Promise<{ handled:
     tokenFile: opts.replyHint?.tokenFile ?? config.tokenFile,
     peer: config.peer,
   };
-  // Ask the DAG for parent metadata, including outbound frames skipped by replay.
-  const parents = new Map<string, CommittedFrame>();
-  async function lookupParent(client: BotBusClient, id: string): Promise<CommittedFrame | null> {
-    const cached = parents.get(id);
-    if (cached) return cached;
-    const stored = (await client.barrier([id], undefined, true)).frames[id];
-    if (!stored) return null;
-    if (parents.size >= KIND_CACHE_KEEP) parents.delete(parents.keys().next().value!);
-    parents.set(id, stored);
-    return stored;
+  function quietKind(frame: Frame): string | undefined {
+    const kind = frame.meta.kind;
+    if (typeof kind === "string") return quietKinds.has(kind) ? kind : undefined;
+    const auto = frame.meta.auto;
+    if (frame.parent !== null && (frame.op === "done" || frame.op === "send") &&
+        typeof auto === "string" && quietKinds.has(auto)) return auto;
+    return undefined;
   }
-  async function quietKind(frame: Frame, client: BotBusClient): Promise<string | undefined> {
-    if (!quietKinds.size) return undefined;
-    const own = frame.meta.kind;
-    if (typeof own === "string" && quietKinds.has(own)) return own;
-    if (frame.parent === null || (frame.op !== "done" && frame.op !== "send")) return undefined;
-    const parent = await lookupParent(client, frame.parent);
-    return parent?.thread === frame.thread && parent.kind && quietKinds.has(parent.kind) ? parent.kind : undefined;
+
+  function logChatSaveError(thread: string, error: unknown): void {
+    log(`thread ${thread}: could not save the chat map: ${error instanceof Error ? error.message : String(error)}`);
   }
   async function deliverHandoff(delivery: OrcaDelivery, thread: string): Promise<void> {
     if (!chats) {
@@ -1805,14 +1852,18 @@ export async function runOrcaBridge(opts: OrcaBridgeOptions): Promise<{ handled:
         return;
       } catch (error) {
         if (!(error instanceof OrcaChatGoneError)) throw error;
-        chats.delete(thread);
+        try { chats.delete(thread); } catch (error) { logChatSaveError(thread, error); }
         log(`thread ${thread}: chat ${known} is gone; opening a new one`);
       }
     }
     const result = await opts.deliver(delivery, { chat: "new" });
     if (result?.chatId) {
-      chats.set(thread, result.chatId);
-      log(`thread ${thread} -> chat ${result.chatId}`);
+      try {
+        chats.set(thread, result.chatId);
+        log(`thread ${thread} -> chat ${result.chatId}`);
+      } catch (error) {
+        logChatSaveError(thread, error);
+      }
     } else {
       log(`thread ${thread}: orca did not report the new chat; the next handoff opens another`);
     }
@@ -1820,14 +1871,14 @@ export async function runOrcaBridge(opts: OrcaBridgeOptions): Promise<{ handled:
   return consumeFrames({
     config, cursorFile, once: opts.once, signal: opts.signal, log,
     connectWaitMs: opts.connectWaitMs, retryDelayMs: opts.retryDelayMs,
-    async handle(frame, client) {
+    async handle(frame) {
       if (frame.to !== config.peer) return;
       if (frame.op !== "send" && frame.op !== "ask" && !(frame.op === "done" && forwardDone)) return;
       if (delivered.has(frame.id)) {
         log(`skip ${frame.id}: already delivered`);
         return;
       }
-      const quiet = await quietKind(frame, client);
+      const quiet = quietKind(frame);
       if (quiet !== undefined) {
         log(`quiet ${frame.op} ${frame.id} from ${frame.from} [${frame.thread}] (kind ${quiet}, seq ${String(frame.meta.seq)}): not delivered`);
         return;

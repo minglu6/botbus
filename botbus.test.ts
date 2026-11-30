@@ -295,13 +295,56 @@ test("serve clears a writer.lock and Unix socket left by a killed writer", posix
   assert.equal(notes.length, 2);
   assert.match(notes[0], /removed stale socket .*bus\.sock/);
   assert.match(notes[1], new RegExp(`removed stale .*writer\\.lock left by pid ${pid}`));
-  assert.equal(readFileSync(join(f.baseDir, "writer.lock"), "utf8"), `${process.pid}\n`);
+  assert.match(readFileSync(join(f.baseDir, "writer.lock"), "utf8"), new RegExp(`^${process.pid}(?: |\\n)`));
   assert.equal(existsSync(join(f.baseDir, "writer.lock.break")), false);
   const client = await f.connect(bus, "muse");
   await bus.ingest(send());
   await watch(client, () => true);
   await bus.close();
   assert.equal(existsSync(join(f.baseDir, "writer.lock")), false);
+});
+
+test("serve recognizes a reboot and a reused PID from Linux writer lock records",
+  { skip: process.platform !== "linux" }, async (t) => {
+    const f = fixture(t);
+    const lock = join(f.baseDir, "writer.lock");
+    const bootId = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    const otherBoot = bootId[0] === "0" ? `1${bootId.slice(1)}` : `0${bootId.slice(1)}`;
+    const stat = readFileSync("/proc/self/stat", "utf8");
+    const start = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/)[19];
+    const current = `${process.pid} ${bootId} ${start}\n`;
+    writeFileSync(lock, current);
+    await assert.rejects(lockKernel(f, []).start(), /Another botbus writer/);
+    for (const record of [`${process.pid} ${otherBoot} ${start}\n`,
+      `${process.pid} ${bootId} ${BigInt(start) + 1n}\n`]) {
+      writeFileSync(lock, record);
+      const bus = lockKernel(f, []);
+      t.after(() => bus.close());
+      await bus.start();
+      assert.equal(readFileSync(lock, "utf8"), current);
+      await bus.close();
+    }
+  });
+
+test("stale recovery preserves replacement writer and break locks", posixOnly, async (t) => {
+  const f = fixture(t);
+  const lock = join(f.baseDir, "writer.lock");
+  const sock = join(f.baseDir, "bus.sock");
+  const pid = await killedWriter(f.baseDir, sock);
+  writeFileSync(lock, `${pid}\n`);
+  const bus = new BotBusKernel({
+    baseDir: f.baseDir, peerTokens: f.peerTokens,
+    log(message) {
+      if (message.startsWith("removed stale socket")) {
+        writeFileSync(lock, `${process.pid}\n`);
+        writeFileSync(`${lock}.break`, "replacement\n");
+      }
+    },
+  });
+  t.after(() => bus.close());
+  await assert.rejects(bus.start(), /Writer lock changed/);
+  assert.equal(readFileSync(lock, "utf8"), `${process.pid}\n`);
+  assert.equal(readFileSync(`${lock}.break`, "utf8"), "replacement\n");
 });
 
 test("serve refuses a lock held by a live process, including one it may not signal", async (t) => {

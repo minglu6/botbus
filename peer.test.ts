@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createConnection, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -378,8 +378,15 @@ test("orca-bridge logs and checkpoints quiet kinds (and replies to them) without
     body: "pong SECRET-BODY", meta: { auto: "ping", idempotencyKey: `auto-${ping.id}` } }));
   const ackReq = createFrame({ from: "muse", to: "orca", op: "send", thread: "ops", body: "ack?", meta: { kind: "ack-request" } });
   await f.bus.ingest(ackReq);
-  await f.bus.ingest(createFrame({ from: "muse", to: "orca", op: "send", thread: "ops", parent: ackReq.id,
-    body: "reply SECRET-BODY" }));
+  const manual = createFrame({ from: "muse", to: "orca", op: "done", thread: "ops", parent: ping.id,
+    body: "manual reply SECRET-BODY" });
+  const followup = createFrame({ from: "muse", to: "orca", op: "send", thread: "ops", parent: ackReq.id,
+    body: "manual follow-up SECRET-BODY" });
+  const alert = createFrame({ from: "muse", to: "orca", op: "send", thread: "ops", parent: ackReq.id,
+    body: "alert SECRET-BODY", meta: { kind: "alert", auto: "ping" } });
+  await f.bus.ingest(manual);
+  await f.bus.ingest(followup);
+  await f.bus.ingest(alert);
   const task = createFrame({ from: "orca", to: "muse", op: "send", thread: "w", body: "real work" });
   await f.bus.ingest(task);
   const result = createFrame({ from: "muse", to: "orca", op: "done", thread: "w", parent: task.id, body: "result" });
@@ -392,23 +399,28 @@ test("orca-bridge logs and checkpoints quiet kinds (and replies to them) without
     config: f.config("orca"), deliver: orca.deliver, cursorFile, dedupeFile: join(f.baseDir, "cursors", "q.delivered"),
     chatMapFile: join(f.baseDir, "cursors", "q.chats.json"), once: true, log: (m) => notes.push(m),
   });
-  assert.deepEqual(orca.calls.map((d) => d.frame.id), [result.id], "only the non-quiet done is delivered");
-  assert.equal(readCursorFile(cursorFile), "6", "quiet frames are checkpointed");
+  assert.deepEqual(orca.calls.map((d) => d.frame.id), [manual.id, followup.id, alert.id, result.id]);
+  assert.equal(readCursorFile(cursorFile), "8", "quiet frames are checkpointed");
   const quiet = notes.filter((m) => m.startsWith("quiet "));
-  assert.equal(quiet.length, 3);
+  assert.equal(quiet.length, 2);
   assert.match(quiet[0], /^quiet done \S+ from muse \[ops\] \(kind ping, seq 2\): not delivered$/);
   assert.match(quiet[1], /^quiet send \S+ from muse \[ops\] \(kind ack-request, seq 3\): not delivered$/);
-  assert.match(quiet[2], /^quiet send \S+ from muse \[ops\] \(kind ack-request, seq 4\): not delivered$/);
   assert.equal(notes.some((m) => m.includes("SECRET-BODY")), false, "the log never carries a body");
+});
 
-  // --quiet-kinds "": everything is delivered.
-  const all = delivered();
-  await runOrcaBridge({
-    config: f.config("orca"), deliver: all.deliver, cursorFile: join(f.baseDir, "cursors", "q2.cursor"),
-    dedupeFile: join(f.baseDir, "cursors", "q2.delivered"), chatMapFile: join(f.baseDir, "cursors", "q2.chats.json"),
-    once: true, quietKinds: [],
+test("orca-bridge CLI accepts an empty --quiet-kinds override", posixOnly, async (t) => {
+  const f = await fixture(t);
+  const ping = createFrame({ from: "muse", to: "orca", op: "send", thread: "ops", body: "ping", meta: { kind: "ping" } });
+  await f.bus.ingest(ping);
+  const fake = join(f.baseDir, "orca");
+  writeFileSync(fake, '#!/bin/sh\ncat >/dev/null\nprintf "%s\\n" \'{"ok":true}\'\n', { mode: 0o700 });
+  const out = await run(["orca-bridge", "--bot", "Blitzcrank", "--orca-bin", fake, "--once", "--quiet-kinds", ""], {
+    BOTBUS_HOME: f.baseDir, BOTBUS_TOKEN_FILE: f.peersFile, ORCA_TERMINAL_HANDLE: "term_fake",
+    BOTBUS_ORCA_QUIET_KINDS: "ping",
   });
-  assert.equal(all.calls.length, 4);
+  assert.equal(out.code, 0, out.stderr);
+  assert.ok(out.stderr.includes(`delivered send ${ping.id}`));
+  assert.equal(readCursorFile(join(f.baseDir, "cursors", "orca-orca-bridge.cursor")), "1");
 });
 
 function chatDeliverer() {
@@ -453,6 +465,41 @@ test("orca-bridge keeps one bot chat per thread and reopens one when it is gone"
   await runOrcaBridge({ ...opts, chat: "new" });
   assert.deepEqual(orca.calls.at(-1), { thread: "t1", type: "handoff", chat: "new" });
   assert.deepEqual(JSON.parse(readFileSync(chatMapFile, "utf8")).threads, { t1: "chat-3", t2: "chat-2" });
+
+  await f.bus.ingest(task("t1", "g"));
+  const targets: (string | undefined)[] = [];
+  await assert.rejects(runOrcaBridge({
+    ...opts,
+    async deliver(_delivery, target) {
+      targets.push(target?.chat);
+      throw new Error("temporary Orca failure");
+    },
+  }), /temporary Orca failure/);
+  assert.deepEqual(targets, ["chat-3"]);
+  assert.deepEqual(JSON.parse(readFileSync(chatMapFile, "utf8")).threads, { t1: "chat-3", t2: "chat-2" });
+
+  for (const [invalid, error] of [["{", /not valid JSON/], ["{}", /has no "threads" map/]] as const) {
+    writeFileSync(chatMapFile, invalid);
+    await assert.rejects(runOrcaBridge(opts), error);
+  }
+});
+
+test("orca-bridge checkpoints a delivered handoff even if the chat map cannot be saved", async (t) => {
+  const f = await fixture(t);
+  const chatMapFile = join(f.baseDir, "chats.json");
+  const cursorFile = join(f.baseDir, "bridge.cursor");
+  const handoff = createFrame({ from: "muse", to: "orca", op: "send", thread: "ops", body: "task" });
+  await f.bus.ingest(handoff);
+  const notes: string[] = [];
+  await runOrcaBridge({
+    config: f.config("orca"), chatMapFile, cursorFile, once: true, log: (message) => notes.push(message),
+    async deliver() {
+      mkdirSync(`${chatMapFile}.tmp-${process.pid}`);
+      return { chatId: "chat-1" };
+    },
+  });
+  assert.equal(readCursorFile(cursorFile), "1");
+  assert.match(notes.join("\n"), /could not save the chat map/);
 });
 
 test("orcaCliDeliver reports the new chat only once orca bot chats confirms it; a gone chat is typed", posixOnly, async (t) => {
