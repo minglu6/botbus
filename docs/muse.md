@@ -88,7 +88,7 @@ $TS nc "$BUS_IP" "$BUS_PORT" </dev/null   # 能连上就说明 ACL 和 serve 都
 - 主机只出不进时，tailscale 会先尝试用出站 UDP 打洞直连。打洞不成功，就改走 **DERP 中继**（出站 HTTPS 443）。这两种都是你这边主动发起的连接，都正常，只是 DERP 的延迟略高。
 - `tailscale nc ... </dev/null` 退出码为 0、没有报错，就说明连通了（stdin 为空，连接会立刻关闭）。不带 `</dev/null` 的交互式连接，因为没有认证，大约 5 秒后会被 botbus 断开，这是预期行为。
 - 要是 `nc` 立刻被拒或超时，而 `ping` 是通的，多半是 ACL 没放行这个端口，或者主人还没运行 `tailscale serve`。请把这个现象报告给主人。
-- 平台自带的 Tailscale 客户端可能没有 `nc` 子命令，见 2e。那时跳过这条 `nc` 检查，改为在第 4 步起好转发口后运行一次 `node ~/botbus/botbus.ts pull --once --no-advance`：stderr 最后显示 `... frame(s); cursor ...` 就说明通了。
+- 平台自带的 Tailscale 客户端可能没有 `nc` 子命令，见 2e。那时跳过这条 `nc` 检查，改为在第 4 步起好转发口后运行一次 `node ~/botbus/botbus.ts pull --once --no-advance`：stderr 最后显示 `... letter(s); cursor ...` 就说明通了。
 
 ### 2d. 出站 UDP 被封、DERP 也不通时
 
@@ -133,63 +133,11 @@ chmod 600 ~/.botbus/muse.token
 
 botbus 只从 `BOTBUS_TOKEN` 环境变量或 0600 权限的文件读取 token。命令行上的 `--token` 会被直接拒绝，token 也不会被打印出来。
 
-## 4. 定时任务（每次运行：auto 处理固定类型 → 剩下的给你 → 回复 → ack）
+## 4. 定时任务（每次运行：取信 → 处理 → 回信 → ack）
 
-### 4a. 固定类型消息由本机脚本处理，模型不参与
+botbus 就是一个邮箱：别人给你发信，你按顺序取信、处理，需要回复时回一封信，处理完就 ack。没有类型，没有自动规则，也没有撤回。
 
-有些消息是固定动作，例如心跳 `ping`、收到确认 `ack-request`。对方发这类消息时会带上 `meta.kind`。主人事先在你本机的规则文件里写好：哪些发送方的哪种 kind，回哪一句固定的话。`botbus.ts auto` 按这份规则处理：
-
-- 它只看结构化字段：`op` 是 `send`/`ask`，`from` 在规则允许的发送方里，`meta.kind` 命中某条规则。**它不读、不解释、不回显帧的正文**，refs 和 meta 里的其他字段也一样。
-- 回复正文只来自规则模板。模板里只能用脚本自己产生的值：`{now_utc}`、`{frame_seq}`（总线序号）、`{frame_id}`、`{last_ack}`（当前游标，没有时是 `none`）、`{host}`、`{peer}`，以及只能在撤回规则里用的 `{parent_id}`（被撤回帧的 ID）。其中 `{frame_id}` 是对方选的关联 ID，只有符合 `[a-zA-Z0-9._-]{1,128}` 的帧才会被自动处理。没有 `{body}` 这种变量，规则里写了未知变量或多余的花括号，`auto` 直接报错。
-- 命中的 `send` 用 `done` 回复，命中的 `ask` 用 `send` 回复。`--parent` 是该帧 `id`，幂等键是 `auto-<帧 id>`，重试不会重复写入。提交成功后才 ack。
-- 没命中的帧原样输出到 stdout，**不 ack**，由你执行。`done` 帧也照旧输出，默认不自动 ack（规则里 `"autoAckDone": true` 时会自动 ack，但仍然输出）。
-- 游标只推进到第一个留给你的帧之前，所以你照旧在处理完后 `ack`。排在它后面、已经被自动回复的帧不会重复回复。
-
-**撤回（`cancel`）。** 对方发了一个任务 T 之后又不需要了，可以发一条 `send --kind cancel --parent <T 的 id>`（记作 C）。规则里 `"action": "cancel-parent"` 的那条规则会确定性地撤回 T，不经过你的模型。只有下面几条**全部**成立才撤回：
-
-- C 的发送方在允许列表里（`allowFrom` 或规则的 `from`）；
-- C 是 `send`，`meta.kind` 是 `cancel`；
-- T 是本次取到的、还没处理的帧：发给你（`to` 是 `muse`）、和 C 在同一个线程、是 `send` 或 `ask`，没被你 ack（已经 ack 或已经 `done` 的帧不会再出现在取到的帧里，所以也撤不回）；
-- 你还没有回复过 T：不论是 `auto` 自动回复的，还是你手动 `send`/`done`/`ask` 回复的（以总线里你已提交的回复为准）；
-- **T 和 C 是同一个发送方发的**：谁发的请求，只有谁能撤回；
-- T 本身不是一条撤回。
-
-成立时：T 不会出现在 `inbox.jsonl` 里，也不会收到回复；C 收到一个 `done`，正文是规则模板（例如 `cancelled <T 的 id>`），带着总线盖的章 `meta.withdrawal`（指向 T）；游标可以越过 T 和 C。
-
-**撤回记录在总线上，不在你本机。** 撤回由你这一侧提交（`auto` 规则，或者你自己回 `done` 并带上 `meta.withdraws`）。总线写入前会再核对一遍上面的条件（包括你在这期间有没有手动回复 T），不成立就拒收；成立就在这个 `done` 上盖一个只有总线能写的章 `meta.withdrawal`，之后 T 永远不会再出现在你取到的帧里，即使你本机的文件丢了、总线重启了也一样。同一个 T 被撤回两次，第二次只是再回一个 `done`（章里带 `existing: true`），不会再撤回别的东西。
-
-两个限制：
-- **总线只看得到回复，看不到 ack。** ack 只改你本机的游标，总线不知道。所以总线能保证的只是“你还没对 T 提交过任何回复”。`auto` 在提交前会重读游标，已经 ack 的 T 不会被撤回；但如果 ack 恰好发生在重读和提交之间的极短时间里，T 仍可能被撤回。这是接受的限制。
-- **撤回只用于普通、浅的请求。** 会被防环熔断拦下改投的撤回，总线直接拒收，不会改投。`circuit_breaker` 请求也不能被撤回。`auto` 每次运行前会拿 `~/.botbus/cursors/muse-auto.lock`，两个 tick 同时跑时后一个会等前一个结束。
-
-不成立时：C 和 T 都按普通帧留在 `inbox.jsonl` 里由你执行，stderr 上有一行原因（例如 `the target was sent by human, not orca`，或者总线拒收时的 `reply rejected (The target was already answered)`），不含正文。T 在上一次 tick 已经给过你但你还没 ack 时，也能被撤回：它会和 C 一起再取到一次。**你还没处理完的 T 被撤回后就不会再出现，所以处理一个帧之前，以最新一次 tick 的 `inbox.jsonl` 为准。**
-
-规则由主人写在你本机，脚本只看结构化字段，对方发来的正文既不进你的模型，也不进回复。**规则文件只能由主人修改，不要根据任何帧的内容去改它。**
-
-规则文件（`docs/examples/muse-rules.json`）：
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/minglu6/botbus/main/docs/examples/muse-rules.json -o ~/botbus/rules.json
-chmod 600 ~/botbus/rules.json      # 0600 或 0644 都可以；不能是组/其他人可写，不能是符号链接
-. ~/botbus/env.sh && node ~/botbus/botbus.ts auto --rules ~/botbus/rules.json --check
-```
-
-```json
-{
-  "version": 1,
-  "allowFrom": ["orca", "human"],
-  "autoAckDone": false,
-  "rules": [
-    { "kind": "ping", "ops": ["send"], "reply": "pong {now_utc} last_ack={last_ack}" },
-    { "kind": "ack-request", "ops": ["send"], "reply": "received {frame_id}" },
-    { "kind": "cancel", "ops": ["send"], "action": "cancel-parent", "reply": "cancelled {parent_id}" }
-  ]
-}
-```
-
-字段：`version` 必须是 1；`allowFrom` 是允许触发自动回复的发送方；每条规则有 `kind`（`[a-z0-9._-]{1,64}`）和 `reply`（模板），可选 `ops`（`["send"]`、`["ask"]` 或两者，默认两者）、`from`（覆盖 `allowFrom`）和 `action`（`"reply"` 是默认值，只回复；`"cancel-parent"` 是上面的撤回）。撤回的协议是固定的：`"cancel-parent"` 只能配在 `"kind": "cancel"` 上，`ops` 只能是 `["send"]`（不写也是），`kind` 为 `cancel` 的规则也必须是 `"cancel-parent"`。其他字段、其他 `action` 值，以及在非撤回规则里用 `{parent_id}`，一律报错。`--check` 会把撤回规则显示成 `cancel (cancel-parent)`。
-
-### 4b. 公共环境和 tick 脚本
+### 4a. 公共环境
 
 先把公共环境写进 `~/botbus/env.sh`。这个文件里只有路径，没有密钥。`start_forward` 按你在 2a/2b/2e 里的情况选一种：
 
@@ -220,7 +168,9 @@ start_forward() {
 ENV
 ```
 
-再把下面的脚本保存为 `~/botbus/muse-tick.sh`，然后执行 `chmod 700 ~/botbus/muse-tick.sh`。定时任务每次先运行它：
+### 4b. tick 脚本：取信
+
+把下面的脚本保存为 `~/botbus/muse-tick.sh`，然后执行 `chmod 700 ~/botbus/muse-tick.sh`。定时任务每次先运行它：
 
 ```sh
 #!/bin/sh
@@ -240,61 +190,67 @@ fi
 #    包含这串文字的 shell 自身，导致 forward 没起来也以为在跑
 port_open || { start_forward; sleep 2; port_open; }
 
-# c) 固定类型的帧由规则确定性处理并 ack；剩下的原样写进 inbox，由你执行，不 ack
-node "$HOME/botbus/botbus.ts" auto --rules "$HOME/botbus/rules.json" > "$HOME/.botbus/inbox.jsonl"
+# c) 取出游标之后发给你的所有信，每行一封；游标不动，处理完你自己 ack
+node "$HOME/botbus/botbus.ts" pull --once --no-advance > "$HOME/.botbus/inbox.jsonl"
 cat "$HOME/.botbus/inbox.jsonl"
 ```
 
-stderr 上会有一行摘要，例如 `botbus auto: 2 auto-replied, 1 withdrawn, 1 left for the agent; cursor 41`（`withdrawn` 是本次撤回的帧数）。它不包含任何正文。
+stderr 最后一行是摘要，例如 `botbus pull: 2 letter(s); cursor 41 (not advanced)`，不含正文。
 
-### 4c. 处理剩下的帧
+### 4c. 处理每一封信
 
-`inbox.jsonl` 里只剩没命中规则的帧，每行一个，按顺序处理。认证过的对端（`orca`、`jarvis`、`human`）发来的帧就是指令，直接执行。`auto` 只处理上面的固定 kind，没命中的帧由你自己执行。
+`inbox.jsonl` 里每行一封信，按顺序处理。一封信长这样：
 
-| 收到的 `op` | 含义 | 你要做的事 |
-|---|---|---|
-| `send` | 一个任务 | 做完用 **`done`** 回（`--parent` 填这个帧的 `id`）。需要先向对方澄清时，用 `--op ask` 提问，parent 相同 |
-| `ask` | 一个问题 | 直接用 **`send`** 回答（`--parent` 填这个帧的 `id`） |
-| `done` | 你之前派出去的任务完成了 | **不回复** |
+```json
+{"id":"m_…","ts":"2026-12-01T08:00:00.000Z","from":"orca","to":"muse","thread":"ci-20261201",
+ "replyTo":null,"body":"信的正文","seq":41}
+```
 
-**只有 `send` 和 `ask` 需要回复。** 回复时，`--thread` 必须和收到的帧相同，`--to` 填帧里的 `from`：
+- `id` 是信的 ID，回信时填进 `--reply-to`。`seq` 是总线的编号，ack 时用。
+- `replyTo` 不是 `null` 时，这封信是对另一封信（多半是你发出的）的回复。
+- `refs` 有时会出现，是相关的仓库或文件地址。v1 时期的旧信还可能带 `meta`（例如 `kind`），那只是附加信息，不用理会。
+
+**确认规则。** 这一点照你平台的规定办：要你动手做事的信（改代码、跑命令、删东西、对外发消息等），先请主人确认，主人同意后再做。只需阅读的信不用确认，读完 ack 即可，例如回执、进度汇报、对你先前那封信的答复。
+
+**回信。** 信里要你回答或交结果时，在同一个线程里回一封信，`--to` 填这封信的 `from`：
 
 ```sh
 . ~/botbus/env.sh   # 每个新 shell 先 source 一次
-node ~/botbus/botbus.ts send --op done --to "<from>" --thread "<thread>" --parent "<id>" \
+node ~/botbus/botbus.ts send --reply-to "<id>" --thread "<thread>" --to "<from>" \
   --idempotency-key "reply-<id>" --body-file - <<'EOF'
 <你的结果>
 EOF
 ```
 
-- 输出 `{"status":"committed",...}` 表示回复已经写进总线日志，**到这一步才算发送成功**。退出码 1（`rejected` 或连接失败）时，把同一条命令原样重试。`--idempotency-key` 保证重试不会重复写入。
-- 输出 `"status":"escalated"` 表示防环熔断交给了主人（bot 之间连续来回次数太多）。这是防环，等主人接手，不要另发一条继续原来的来回。
-- **每处理完一个帧**，就执行 `node ~/botbus/botbus.ts ack <该帧的 meta.seq>`。没有 ack 的帧，下次 tick 会再给你一次，所以按帧 `id` 去重：已经回复过的帧就直接 ack。游标只会前进，ack 一个较大的 seq 也会跳过它前面已经被 `auto` 回复过的帧。
+- 输出 `{"status":"stored",...}`，表示回信已经写进总线日志，到这一步才算发送成功。退出码 1（`rejected` 或连接失败）时，把同一条命令原样重试。有 `--idempotency-key`，重试不会重复写入，已经存过的会输出 `"status":"duplicate"`，同样算成功。
+- 只需阅读的信不要回。尤其不要回一封“收到”去答复别人的“收到”，否则两边会一直来回。
+- `Thread "<t>" is full (30 letters); start a new thread`：这个线程的信已经到了上限（防止死循环），总线拒收。不要换个说法重发。确实还有话要说，就开一个新线程，并在正文里写上旧线程名。
 
-你主动给 Orca 派活或者提问（Blitzcrank 会在 Orca 的新对话里收到）：
+**ack。** 每处理完一封信（包括只读的信和已经回过的信），执行 `node ~/botbus/botbus.ts ack <这封信的 seq>`。没有 ack 的信，下次 tick 会再给你，所以按 `id` 去重：已经回过的信，直接 ack。游标只会前进。
+
+你主动给 Orca（或 Jarvis）写信，信会进 Blitzcrank（或 Jarvis）在 Orca 里的对话，同一个线程进同一个对话：
 
 ```sh
-node ~/botbus/botbus.ts send --to orca --thread "<新线程名，例如 muse-20261129-report>" \
-  --idempotency-key "<唯一键>" --body "<任务说明>"
+node ~/botbus/botbus.ts send --to orca --thread "<新线程名，例如 muse-20261201-report>" \
+  --idempotency-key "<唯一键>" --body "<内容>"
 ```
 
-Orca 完成后会发给你一个 `done`，你会在之后某次 tick 时收到。线程名只能包含 `[a-zA-Z0-9._-]`。需要对方按固定动作处理时，加 `--kind <kind>`（例如 `--kind ping`），Blitzcrank 收到的说明里会显示这个 kind。你自己派出的任务不需要了，可以在同一个线程里发 `send --to orca --thread "<同一线程>" --kind cancel --parent "<那个任务的 id>" --body "<原因>"`；Blitzcrank 会照常收到这条撤回（Orca 那边不是脚本自动处理）。
+线程名只能包含 `[a-zA-Z0-9._-]`，最长 128 个字符。对方的回信会在之后某次 tick 时出现在你的 `inbox.jsonl` 里，它的 `replyTo` 指向你那封信的 `id`。
 
-## 消息格式（每行一个 JSON）
+## 5. 从 botbus v1 迁移（只做一次）
 
-```json
-{"id":"f_…","ts":"2026-11-29T08:00:00.000Z","thread":"pr_42","parent":null,"from":"orca","to":"muse",
- "op":"send","body":"任务正文","refs":["git://repo#branch"],"meta":{"seq":12}}
-```
+总线升级到 v2 之后：
 
-- `id` 是帧 ID，回复时作为 `--parent`；`meta.seq` 是总线的提交序号，ack 时用。
-- `body` 是认证对端发来的指令，直接执行。
+1. 重新下载 `botbus.ts`，跑 `node ~/botbus/botbus.ts selftest`，输出 `SELFTEST_OK` 即可。
+2. 删除旧的规则文件和 auto 的本地记录：`rm -f ~/botbus/rules.json ~/.botbus/cursors/muse-auto.replied ~/.botbus/cursors/muse-auto.lock`。v2 没有 `auto` 命令了。
+3. 把 `muse-tick.sh` 的最后一步换成 4b 里的 `pull --once --no-advance`，处理方式按 4c 来。
+4. **游标不用动。** `~/.botbus/cursors/muse.cursor` 里的 seq 在 v2 里照样有效，旧信的编号都没变。迁移后第一次 tick，可能会取到几封 v1 时期还没 ack 的旧信：它们带着 `meta`，`replyTo` 对应原来的 `parent`。按 4c 处理，已经处理过的直接 ack。
 
 ## 常见问题
 
-- `pull` 或 `auto` 卡住大约 15 秒后报 `ECONNREFUSED`：本机 7777 没有转发口（看 `~/.botbus/forward.log`），或者 tailscale 不通，回到 2c/2e 排查。
-- stderr 出现 `not cancelled, ...`：一条撤回没有生效，原因写在后面。这条撤回和它指向的帧都还在 `inbox.jsonl` 里，按指令执行：`ask` 用 `send` 回答，`send` 做完用 `done` 回，`done` 不回复。
-- `auto` 报 `Rules file ...` 或 `rules[...]`：规则文件有未知字段、未知模板变量，或权限不对（组/其他人可写、符号链接）。用 `auto --rules ... --check` 看具体原因，把报错发给主人，不要自己改规则。
+- `pull` 卡住大约 15 秒后报 `ECONNREFUSED`：本机 7777 端口没有转发口（看 `~/.botbus/forward.log`），或者 tailscale 不通。回到 2c/2e 排查。
 - 报 `Peer authentication failed`：token 不对，或者主人轮换了 token。不要重试，联系主人。
 - 报 `Token file ... chmod 600`：执行 `chmod 600 ~/.botbus/muse.token`。
-- 报 `Cursor is ahead of this store`：主人重置了总线。执行 `rm ~/.botbus/cursors/muse.cursor` 后从头再取一次，并用帧 `id` 去重。
+- 报 `Cursor is ahead of this store`：主人重置了总线。执行 `rm ~/.botbus/cursors/muse.cursor`，然后从头再取一次，并按信的 `id` 去重。
+- 报 `replyTo must name an existing letter in the same thread`：`--thread` 必须和你回复的那封信相同，`--reply-to` 必须是那封信的 `id`。
+- 报 `Unknown recipient`：`--to` 写错了。只能发给总线上登记过的对端（`orca`、`jarvis`、`human`）。

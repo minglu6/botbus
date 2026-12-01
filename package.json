@@ -4,7 +4,7 @@
   "type": "module",
   "engines": { "node": ">=22.18.0" },
   "scripts": {
-    "test": "node --test botbus.test.ts peer.test.ts auto.test.ts",
+    "test": "node --test botbus.test.ts peer.test.ts",
     "selftest": "node botbus.ts selftest"
   }
 }
