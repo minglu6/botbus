@@ -56,7 +56,7 @@
 
 ### 3a. 准备 token
 
-如果还没有 `peers.json`，按 README 的 *Run locally* 生成，它里面要包含 `human`、`orca`、`muse` 三项。然后单独导出 Muse 和 Orca 的 token 文件：
+如果还没有 `peers.json`，按 README 的 *Commands* 一节生成。它里面要包含 `human`、`orca`、`muse`（mac-mini 上的 Jarvis 也连这条总线时，再加 `jarvis`）。然后单独导出 Muse 和 Orca 的 token 文件：
 
 ```sh
 export BOTBUS_HOME="$HOME/.botbus"
@@ -77,6 +77,8 @@ orca terminal create --keep-open --title botbus-serve \
   --command 'node ~/workspace/botbus/botbus.ts serve ~/.botbus --tcp 127.0.0.1:7777'
 ```
 
+一个线程最多 30 封信，之后总线拒收新信（防止两个机器人无限来回）。要改上限，加 `--max-thread-letters N`。
+
 ### 3c. 把端口暴露给 tailnet
 
 ```sh
@@ -92,15 +94,25 @@ tailscale serve status      # 应看到 tcp://gcp-us...:7777 -> tcp://127.0.0.1:
 
 ```sh
 orca terminal create --keep-open --title botbus-orca-bridge --command \
-  'BOTBUS_TOKEN_FILE=~/.botbus/orca.token node ~/workspace/botbus/botbus.ts orca-bridge --bot Blitzcrank'
+  'BOTBUS_TOKEN_FILE=~/.botbus/orca.token node ~/workspace/botbus/botbus.ts orca-bridge --bot Blitzcrank --orca-bin ~/.config/orca/cli/bin/orca'
 ```
 
-可选参数：
+发给 `orca` 的每封信都会进 Blitzcrank 的对话。同一个线程进同一个对话：第一次开一个新对话，之后复用（映射存在 `~/.botbus/cursors/orca-orca-bridge.chats.json`）；对话被关掉或已不存在时，自动再开一个。Orca 收下之后才推进游标，已投递的信按 `id` 记在 `orca-orca-bridge.delivered` 里，不会重复投递。
 
-- `--chat thread|new|<id>`：handoff 投到哪个对话。默认 `thread`：同一个 botbus thread 的任务进同一个对话，第一次用 `new` 开新对话，之后复用（映射存在 `~/.botbus/cursors/orca-orca-bridge.chats.json`）；对话被关掉或不存在时自动再开一个。`new` 每个任务开一个新对话，`<id>` 固定投到某个已有对话。
-- `--quiet-kinds <a,b>`：命中 `meta.kind` 的消息，以及未显式设置 kind 且 `meta.auto` 命中的自动回复，只记录一行无正文的摘要并推进 checkpoint。手写回复和带有非静默 kind 的回复照常投递。`auto:cancel`（唯一支持的 `auto:` 写法）只静默总线盖章的撤回回复（`op` 为 `done` 且带总线写入的 `meta.withdrawal`，peer 无法自己写这个字段），只设了 `meta.auto` 的帧和撤回请求本身照常投递。默认 `ping,ack-request,auto:cancel`（Muse 对撤回的自动 `done` 静默，Muse 发给 Orca 的撤回照常送到 Blitzcrank），`--quiet-kinds ""` 关闭。
-- `--orca-bin <path>`：指定 orca CLI 的路径。`orca` 不在 PATH 里时用，例如 `~/.config/orca/linux-orca-cli-shim/orca`。
-- `--no-done`：不转发 `done` 帧。默认会把 `done` 作为 `status` 投进 Blitzcrank 的 Home Chat。
+参数：
+
+- `--orca-bin <path>`：orca CLI 的路径。`orca` 不在 PATH 里时要传，在 gcp-us 上是 `~/.config/orca/cli/bin/orca`。
+- `--orca-from <handle>`：不在 Orca 终端里运行时，指定发送方终端。
+- `BOTBUS_PEER`：桥接以哪个对端身份收信，默认 `orca`。mac-mini 上的 Jarvis 桥接用 `jarvis`，见下面 3e。
+
+### 3e. mac-mini 上的 Jarvis 桥接
+
+前提是 mac-mini 本机的 `127.0.0.1:7777` 能连到总线，这一点和现在一样。在 mac-mini 的一个 Orca 终端里运行：
+
+```sh
+BOTBUS_PEER=jarvis BOTBUS_ENDPOINT=tcp://127.0.0.1:7777 BOTBUS_TOKEN_FILE=~/.botbus/jarvis.token \
+  node ~/workspace/botbus/botbus.ts orca-bridge --bot Jarvis
+```
 
 ## 4. 验证
 
@@ -111,7 +123,7 @@ tailscale status | grep muse         # Muse 上线后能看到它，带 tag:muse
 tailscale serve status
 ```
 
-请 Muse 按照 docs/muse.md 第 2c 节，运行 `tailscale nc 100.97.30.118 7777 </dev/null` 测试连通，再运行一次 `pull --once`。
+请 Muse 按照 docs/muse.md 第 2c 节，运行 `tailscale nc 100.97.30.118 7777 </dev/null` 测试连通，再运行一次 `pull --once --no-advance`。
 
 ## 5. 撤销
 

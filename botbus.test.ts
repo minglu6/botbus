@@ -2,19 +2,16 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import {
-  BotBusClient, BotBusKernel, createFrame, encodeFrameLine,
-  frameCursor, type BusExtension, type Frame,
-} from "./botbus.ts";
+import { BotBusClient, BotBusKernel, keyedLetterId, type Letter, type SendInput } from "./botbus.ts";
 
-function fixture(t: TestContext) {
+function fixture(t: TestContext, maxThreadLetters?: number) {
   const baseDir = mkdtempSync(join(tmpdir(), "bb-"));
   const peerTokens: Record<string, string> = {};
-  for (const peer of ["human", "orca", "muse", "*"]) peerTokens[peer] = randomBytes(32).toString("hex");
+  for (const peer of ["human", "orca", "muse", "jarvis", "*"]) peerTokens[peer] = randomBytes(32).toString("hex");
   const kernels: BotBusKernel[] = [];
   t.after(async () => {
     try { for (const bus of kernels) await bus.close(); }
@@ -22,214 +19,299 @@ function fixture(t: TestContext) {
   });
   return {
     baseDir, peerTokens,
-    async start(extensions?: BusExtension[]) {
-      const bus = new BotBusKernel({ baseDir, peerTokens, extensions });
+    async start() {
+      const bus = new BotBusKernel({ baseDir, peerTokens, maxThreadLetters });
       kernels.push(bus);
       await bus.start();
       return bus;
     },
-    async connect(bus: BotBusKernel, peer: string, cursor: string | null = null) {
-      const client = await BotBusClient.connect(peer, bus.endpoint, { token: peerTokens[peer], cursor });
+    async connect(bus: BotBusKernel, peer: string, after?: string | null) {
+      const client = await BotBusClient.connect(peer, bus.endpoint, { token: peerTokens[peer], after });
       t.after(() => client.close());
       return client;
     },
   };
 }
 
-function send(fields: Partial<Frame> = {}): Frame {
-  return createFrame({ from: "orca", to: "muse", op: "send", thread: "work", ...fields });
+function letter(fields: Partial<SendInput> = {}): SendInput {
+  return { to: "muse", thread: "work", body: "hello", ...fields };
 }
 
-function watch(client: BotBusClient, predicate: (frame: Frame) => boolean): Promise<Frame> {
+async function stored(bus: BotBusKernel, from: string, input: SendInput): Promise<Letter> {
+  const result = await bus.post(from, input);
+  assert.notEqual(result.status, "rejected", result.status === "rejected" ? result.error : "");
+  return (result as { letter: Letter }).letter;
+}
+
+function next(client: BotBusClient, predicate: (letter: Letter) => boolean = () => true): Promise<Letter> {
   return new Promise((resolve, reject) => {
-    let unsubscribe: (() => void) | undefined;
-    let seen = false;
-    const timer = setTimeout(() => {
-      unsubscribe?.();
-      reject(new Error(`Timed out waiting for ${client.peerId}`));
-    }, 1500);
-    unsubscribe = client.onFrame((frame) => {
-      if (seen || !predicate(frame)) return;
-      seen = true;
+    const timer = setTimeout(() => { off(); reject(new Error(`Timed out waiting for ${client.peer}`)); }, 1500);
+    let found = false;
+    const off = client.onLetter((l) => {
+      if (found || !predicate(l)) return;
+      found = true;
       clearTimeout(timer);
-      unsubscribe?.();
-      resolve(frame);
+      queueMicrotask(() => off());
+      resolve(l);
     });
-    if (seen) unsubscribe();
   });
 }
 
-test("cursor follows append order across threads and restart; first subscriber gets replay", async (t) => {
+test("send and reply: the bus writes id, ts, from and seq; a reply must name a letter in the same thread", async (t) => {
   const f = fixture(t);
-  let bus = await f.start();
-  const first = send({ id: "f_900", thread: "z" });
-  const late = send({ id: "f_100", thread: "a" });
-  await bus.ingest(first);
-  const client = await f.connect(bus, "muse");
-  const cursor = frameCursor(await watch(client, (frame) => frame.id === first.id));
-  client.close();
-  await bus.ingest(late);
-  await bus.close();
-  bus = await f.start();
-  const reconnected = await f.connect(bus, "muse", cursor);
-  const replay: Frame[] = [];
-  reconnected.onFrame((frame) => replay.push(frame))();
-  assert.deepEqual(replay.map((frame) => [frame.id, frameCursor(frame)]), [[late.id, "2"]]);
-  await assert.rejects(f.connect(bus, "muse", "9"), /ahead of this store/);
+  const bus = await f.start();
+  const human = await f.connect(bus, "human", null);
+  const muse = await f.connect(bus, "muse", null);
+
+  const arriving = next(muse);
+  const sent = await human.send({ to: "muse", thread: "t1", body: "check CI", refs: ["git://repo#main"] });
+  assert.equal(sent.status, "stored");
+  const task = await arriving;
+  assert.deepEqual(Object.keys(task), ["id", "ts", "from", "to", "thread", "replyTo", "body", "refs", "seq"]);
+  assert.deepEqual({ ...task, id: "", ts: "" },
+    { id: "", ts: "", from: "human", to: "muse", thread: "t1", replyTo: null, body: "check CI", refs: ["git://repo#main"], seq: 1 });
+
+  const replied = next(human);
+  assert.equal((await muse.send({ to: "human", thread: "t1", replyTo: task.id, body: "green" })).status, "stored");
+  assert.equal((await replied).replyTo, task.id);
+
+  for (const [input, error] of [
+    [{ to: "human", thread: "t1", replyTo: "missing", body: "x" }, /existing letter in the same thread/],
+    [{ to: "human", thread: "other", replyTo: task.id, body: "x" }, /existing letter in the same thread/],
+    [{ to: "nobody", thread: "t1", body: "x" }, /Unknown recipient "nobody"/],
+    [{ to: "*", thread: "t1", body: "x" }, /Unknown recipient/],
+    [{ to: "human", thread: "../x", body: "x" }, /thread must be/],
+  ] as const) {
+    const result = await muse.send(input as SendInput);
+    assert.equal(result.status, "rejected");
+    assert.match((result as { error: string }).error, error);
+  }
+  const lines = readFileSync(join(f.baseDir, "threads", "t1.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual(lines.map((l) => [l.from, l.seq, l.replyTo === task.id]), [["human", 1, false], ["muse", 2, true]]);
 });
 
-test("an append queued during an async sync hook arrives live after replay", { timeout: 5000 }, async (t) => {
+test("the inbox replays from the cursor after a restart, then delivers live on the same connection", async (t) => {
   const f = fixture(t);
-  const entered = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
-  const bus = await f.start([{
-    name: "slow-sync",
-    async onSync(_peer, _cursor, backlog) {
-      entered.resolve();
-      await release.promise;
-      return backlog.reverse(); // Hooks may filter frames, but cannot change delivery order.
-    },
+  let bus = await f.start();
+  const a = await stored(bus, "human", letter({ thread: "a", body: "1" }));
+  await stored(bus, "human", letter({ to: "orca", thread: "b", body: "not mine" }));
+  const c = await stored(bus, "orca", letter({ thread: "b", body: "2" }));
+  await bus.close();
+
+  bus = await f.start();
+  const fromStart = await f.connect(bus, "muse", null);
+  assert.equal(fromStart.replayed, 2);
+  assert.equal(fromStart.latest, "3");
+  const seen: Letter[] = [];
+  fromStart.onLetter((l) => seen.push(l));
+  assert.deepEqual(seen.map((l) => [l.id, l.seq]), [[a.id, 1], [c.id, 3]]);
+
+  const afterAck = await f.connect(bus, "muse", String(a.seq));
+  assert.deepEqual(await next(afterAck), c);
+  const live = next(afterAck, (l) => l.body === "3");
+  await stored(bus, "human", letter({ thread: "a", body: "3" }));
+  assert.equal((await live).seq, 4);
+
+  await assert.rejects(f.connect(bus, "muse", "99"), /ahead of this store/);
+  // Without `after` the connection only sends: no replay and no live letters.
+  const sender = await f.connect(bus, "muse");
+  assert.equal(sender.replayed, 0);
+  const got: Letter[] = [];
+  sender.onLetter((l) => got.push(l));
+  await stored(bus, "human", letter({ thread: "a", body: "4" }));
+  await sender.send(letter({ to: "human", thread: "a", body: "sync point" }));
+  assert.deepEqual(got, []);
+});
+
+test("an idempotency key stores one letter per sender and thread; a retry returns the stored letter", async (t) => {
+  const f = fixture(t);
+  const bus = await f.start();
+  const muse = await f.connect(bus, "muse");
+  const first = await muse.send(letter({ to: "orca", body: "report", key: "r-1" }));
+  const retry = await muse.send(letter({ to: "orca", body: "report (retried)", key: "r-1" }));
+  assert.equal(first.status, "stored");
+  assert.equal(retry.status, "duplicate");
+  assert.deepEqual((retry as { letter: Letter }).letter, (first as { letter: Letter }).letter);
+  assert.equal((first as { letter: Letter }).letter.id, keyedLetterId("muse", "work", "r-1"));
+  // Another thread, or another sender, is a different letter.
+  assert.equal((await muse.send(letter({ to: "orca", thread: "w2", key: "r-1" }))).status, "stored");
+  assert.equal((await bus.post("human", letter({ key: "r-1" }))).status, "stored");
+  assert.equal(bus.store.latest, 3);
+});
+
+test("a thread refuses new letters once it holds the limit; retries of stored letters still answer", async (t) => {
+  const f = fixture(t, 3);
+  const bus = await f.start();
+  const orca = await f.connect(bus, "orca");
+  const keyed = await orca.send(letter({ key: "k" }));
+  await orca.send(letter());
+  await orca.send(letter());
+  const full = await orca.send(letter());
+  assert.equal(full.status, "rejected");
+  assert.equal((full as { error: string }).error, 'Thread "work" is full (3 letters); start a new thread');
+  assert.equal((await orca.send(letter({ key: "k" }))).status, "duplicate");
+  assert.equal((keyed as { letter: Letter }).letter.seq, 1);
+  assert.equal((await orca.send(letter({ thread: "work-2" }))).status, "stored");
+  assert.throws(() => new BotBusKernel({ baseDir: f.baseDir, peerTokens: f.peerTokens, maxThreadLetters: 0 }), /positive integer/);
+});
+
+test("peers cannot impersonate others, write bus fields, or read without a token; `*` only observes", async (t) => {
+  const f = fixture(t);
+  const bus = await f.start();
+  await assert.rejects(BotBusClient.connect("human", bus.endpoint, { token: f.peerTokens.muse, after: null }), /authentication failed/);
+  await assert.rejects(BotBusClient.connect("ghost", bus.endpoint, { token: f.peerTokens.muse }), /authentication failed/);
+
+  const muse = await f.connect(bus, "muse");
+  const forged = await muse.send({ ...letter({ to: "orca" }), from: "human" } as SendInput);
+  assert.equal(forged.status, "rejected");
+  assert.match((forged as { error: string }).error, /Authenticated as muse; cannot send as another peer/);
+  for (const field of ["seq", "id", "ts", "meta"]) {
+    const result = await muse.send({ ...letter({ to: "orca" }), [field]: field === "meta" ? { kind: "x" } : 7 } as SendInput);
+    assert.equal(result.status, "rejected");
+    assert.match((result as { error: string }).error, new RegExp(`"${field}" is written by the bus`));
+  }
+  const extra = await muse.send({ ...letter({ to: "orca" }), op: "done" } as SendInput);
+  assert.match((extra as { error: string }).error, /Unknown field "op"/);
+  assert.equal(bus.store.latest, 0, "nothing was stored");
+
+  const observer = await f.connect(bus, "*", null);
+  const watched = next(observer);
+  const sent = await muse.send(letter({ to: "orca" }));
+  assert.equal((await watched).id, (sent as { letter: Letter }).letter.id);
+  const refused = await observer.send(letter());
+  assert.match((refused as { error: string }).error, /observer cannot send/);
+
+  // A raw socket must say hello before anything else.
+  const raw = createConnection(bus.endpoint);
+  raw.write(`${JSON.stringify({ type: "send", ...letter() })}\n`);
+  let answer = "";
+  raw.on("data", (chunk) => { answer += chunk; });
+  await new Promise<void>((res) => raw.once("close", () => res()));
+  assert.match(answer, /Say hello first/);
+});
+
+test("botbus v1 logs load as letters: parent becomes replyTo, seq is kept, meta is information", async (t) => {
+  const f = fixture(t);
+  const threads = join(f.baseDir, "threads");
+  mkdirSync(threads, { recursive: true });
+  // The shapes the v1 bus wrote (ids, keys and meta as in a real log; bodies made up).
+  const v1 = {
+    "muse-hello-20261129": [
+      { id: "k_2be1692f7abeddab81daee30e0f6f1a1", ts: "2026-11-29T09:00:00.000Z", thread: "muse-hello-20261129", parent: null,
+        from: "muse", to: "orca", op: "send", body: "hello from muse", refs: [], meta: { idempotencyKey: "hello-1", hop: 1, seq: 1 } },
+      { id: keyedLetterId("orca", "muse-hello-20261129", "reply-k_2be1692f7abeddab81daee30e0f6f1a1"), ts: "2026-11-29T09:01:00.000Z",
+        thread: "muse-hello-20261129", parent: "k_2be1692f7abeddab81daee30e0f6f1a1", from: "orca", to: "muse", op: "done",
+        body: "hi", refs: [], meta: { idempotencyKey: "reply-k_2be1692f7abeddab81daee30e0f6f1a1", seq: 4 } },
+    ],
+    "cancel-test-0730": [
+      { id: "k_6383fd3bf5fe01e5c8bfdaf3d84dedb2", ts: "2026-11-30T07:30:00.000Z", thread: "cancel-test-0730", parent: null,
+        from: "orca", to: "muse", op: "send", body: "task", refs: [], meta: { idempotencyKey: "ct-req", hop: 1, seq: 2 } },
+      { id: "k_82115a8b749e631b38e654aa00000000", ts: "2026-11-30T07:31:00.000Z", thread: "cancel-test-0730",
+        parent: "k_6383fd3bf5fe01e5c8bfdaf3d84dedb2", from: "muse", to: "orca", op: "done", body: "cancelled", refs: [],
+        meta: { idempotencyKey: "auto-k_ed19", auto: "cancel", seq: 3,
+          withdrawal: { v: 1, target: "k_6383fd3bf5fe01e5c8bfdaf3d84dedb2", cancel: "k_ed19445da333cb80d95fbc4355db5a99" } } },
+    ],
+  };
+  const original: Record<string, string> = {};
+  for (const [thread, frames] of Object.entries(v1)) {
+    original[thread] = frames.map((frame) => `${JSON.stringify(frame)}\n`).join("");
+    writeFileSync(join(threads, `${thread}.jsonl`), original[thread]);
+  }
+
+  const bus = await f.start();
+  assert.equal(bus.store.latest, 4);
+  const muse = await f.connect(bus, "muse", "2");
+  const inbox: Letter[] = [];
+  muse.onLetter((l) => inbox.push(l));
+  assert.deepEqual(inbox, [{
+    id: v1["muse-hello-20261129"][1].id, ts: "2026-11-29T09:01:00.000Z", from: "orca", to: "muse",
+    thread: "muse-hello-20261129", replyTo: "k_2be1692f7abeddab81daee30e0f6f1a1", body: "hi",
+    meta: { idempotencyKey: "reply-k_2be1692f7abeddab81daee30e0f6f1a1" }, seq: 4,
   }]);
-  const backlog = [send(), send()];
-  for (const frame of backlog) await bus.ingest(frame);
-  const connecting = f.connect(bus, "muse");
-  await Promise.race([entered.promise, connecting.then(() => assert.fail("Sync did not wait"))]);
-  const live = send();
-  const publishing = bus.ingest(live);
-  release.resolve();
-  const client = await connecting;
-  const seen: string[] = [];
-  const received = Promise.withResolvers<void>();
-  client.onFrame((frame) => {
-    seen.push(frame.id);
-    if (frame.id === live.id) received.resolve();
-  });
-  await Promise.all([publishing, received.promise]);
-  assert.deepEqual(seen, [...backlog, live].map((frame) => frame.id));
-});
+  const orcaInbox = await f.connect(bus, "orca", null);
+  const orcaLetters: Letter[] = [];
+  orcaInbox.onLetter((l) => orcaLetters.push(l));
+  // The v1 withdrawal stays on its done as information (the withdrawn task itself: see the next test).
+  assert.deepEqual(orcaLetters.map((l) => [l.seq, l.meta?.auto]), [[1, undefined], [3, "cancel"]]);
+  assert.equal(bus.store.get("k_6383fd3bf5fe01e5c8bfdaf3d84dedb2")?.to, "muse");
 
-test("duplicate IDs and thread-scoped idempotency keys are not appended or delivered twice", async (t) => {
-  const f = fixture(t);
-  let bus = await f.start();
-  const muse = await f.connect(bus, "muse");
-  const seen: string[] = [];
-  muse.onFrame((frame) => seen.push(frame.id));
-  const first = send({ meta: { idempotencyKey: "job-1" } });
-  const keyedRetry = send({ meta: { idempotencyKey: "job-1" } });
-  const otherThread = send({ thread: "separate", meta: { idempotencyKey: "job-1" } });
-  const delivered = watch(muse, (frame) => frame.id === otherThread.id);
-  await Promise.all([first, first, keyedRetry, otherThread].map((frame) => bus.ingest(frame)));
-  await delivered;
-  assert.deepEqual(seen, [first.id, otherThread.id]);
-  assert.deepEqual(bus.dag.readThread("work").map((frame) => frame.id), [first.id]);
+  // New letters continue the numbering; a reply to a v1 frame works; a retried v1 key is a duplicate.
+  const reply = await muse.send({ to: "orca", thread: "cancel-test-0730", replyTo: "k_6383fd3bf5fe01e5c8bfdaf3d84dedb2", body: "ok" });
+  assert.equal((reply as { letter: Letter }).letter.seq, 5);
+  const orcaSender = await f.connect(bus, "orca");
+  const retried = await orcaSender.send({ to: "muse", thread: "muse-hello-20261129", body: "hi again",
+    key: "reply-k_2be1692f7abeddab81daee30e0f6f1a1" });
+  assert.equal(retried.status, "duplicate");
+  assert.equal((retried as { letter: Letter }).letter.seq, 4);
+
   await bus.close();
-  bus = await f.start();
-  await bus.ingest(keyedRetry);
-  await bus.ingest(first);
-  assert.equal(bus.dag.latestCursor(), "2");
+  const reloaded = await f.start();
+  assert.equal(reloaded.store.latest, 5);
+  assert.equal(readFileSync(join(threads, "muse-hello-20261129.jsonl"), "utf8"), original["muse-hello-20261129"], "old lines are never rewritten");
+  const newLine = JSON.parse(readFileSync(join(threads, "cancel-test-0730.jsonl"), "utf8").trim().split("\n")[2]);
+  assert.deepEqual(Object.keys(newLine), ["id", "ts", "from", "to", "thread", "replyTo", "body", "seq"]);
 });
 
-test("frames already in the log replay as stored, including records from an older bus", async (t) => {
+test("letters withdrawn under botbus v1 are never delivered again, from any cursor", async (t) => {
   const f = fixture(t);
-  const dir = join(f.baseDir, "threads");
-  mkdirSync(dir);
-  const ask = createFrame({
-    id: "ask1", from: "orca", to: "human", op: "ask", thread: "work",
-    body: "older record",
-    meta: { kind: "approval", pendingApproval: send({ id: "nested" }), target: "muse" },
-  });
-  const decision = createFrame({
-    id: "dec1", from: "human", to: "orca", op: "send", thread: "work", parent: ask.id,
-    body: "allow", meta: { approvalDecision: "allow", decision: "allow" },
-  });
-  const delivered = createFrame({
-    id: "approval_old", from: "orca", to: "muse", op: "send", thread: "work", parent: decision.id,
-    body: "do the task", meta: { approvedBy: "human", risk: "high" },
-  });
-  const stored = [ask, decision, delivered].map((frame, index) =>
-    ({ ...frame, meta: { ...frame.meta, seq: index + 1 } }));
-  const path = join(dir, "work.jsonl");
-  const before = stored.map((frame) => JSON.stringify(frame)).join("\n") + "\n";
-  writeFileSync(path, before);
-  let bus = await f.start();
-  assert.equal(readFileSync(path, "utf8"), before, "startup leaves the log bytes alone");
-  assert.equal(bus.dag.latestCursor(), "3");
-  assert.equal(bus.dag.getFrame(ask.id)?.meta.kind, "approval");
-  assert.equal(bus.dag.getFrame(delivered.id)?.meta.approvedBy, "human");
-  assert.equal(bus.dag.deriveStatus("work", ask.id), "running");
-  const muse = await f.connect(bus, "muse");
-  const replay: Frame[] = [];
-  muse.onFrame((frame) => replay.push(frame))();
-  assert.deepEqual(replay.map((frame) => frame.id), [delivered.id]);
-  await bus.close();
-  bus = await f.start();
-  assert.equal(bus.dag.latestCursor(), "3", "restart does not append anything for the old records");
-  assert.equal(readFileSync(path, "utf8"), before);
-});
+  const threads = join(f.baseDir, "threads");
+  mkdirSync(threads, { recursive: true });
+  // As in the real log: orca's task, orca's cancel (parent: the task), and muse's auto `done`
+  // (parent: the cancel) carrying the bus stamp meta.withdrawal.target = the task.
+  const task = "k_6383fd3bf5fe01e5c8bfdaf3d84dedb2";
+  const cancel = "k_ed19445da333cb80d95fbc4355db5a99";
+  const frame = (seq: number, id: string, from: string, to: string, op: string, parent: string | null, meta: object = {}) =>
+    ({ id, ts: "2026-11-30T07:30:00.000Z", thread: "cancel-test-0730", parent, from, to, op, body: `frame ${seq}`, refs: [],
+      meta: { ...meta, seq } });
+  const frames = [
+    frame(1, task, "orca", "muse", "send", null, { idempotencyKey: "ct-req", hop: 1 }),
+    frame(2, cancel, "orca", "muse", "send", task, { idempotencyKey: "ct-cancel", kind: "cancel", hop: 2 }),
+    frame(3, "k_82115a8b749e631b38e654aa00000000", "muse", "orca", "done", cancel,
+      { idempotencyKey: "auto-k_ed19", auto: "cancel", withdrawal: { v: 1, target: task, cancel } }),
+    // Not withdrawals: a stamp on a send, and a done by a peer the target was not sent to.
+    frame(4, "k_t2", "orca", "muse", "send", null),
+    frame(5, "k_s5", "orca", "muse", "send", "k_t2", { withdrawal: { v: 1, target: "k_t2", cancel: "x" } }),
+    frame(6, "k_d6", "human", "orca", "done", "k_t2", { withdrawal: { v: 1, target: "k_t2", cancel: "x" } }),
+  ];
+  writeFileSync(join(threads, "cancel-test-0730.jsonl"), frames.map((fr) => `${JSON.stringify(fr)}\n`).join(""));
 
-test("sockets authenticate before replay and cannot write as another peer or set server fields", async (t) => {
-  const f = fixture(t);
   const bus = await f.start();
-  await bus.ingest(send());
-  await assert.rejects(
-    BotBusClient.connect("human", bus.endpoint, { token: f.peerTokens.orca }), /authentication failed/,
-  );
-  const orca = await f.connect(bus, "orca");
-  const senderError = watch(orca, (frame) => frame.op === "sync" && !!frame.meta.error);
-  orca.emitRaw(send({ from: "human" }));
-  assert.match((await senderError).body, /authenticated writer/);
-  const reservedError = watch(orca, (frame) => frame.op === "sync" && !!frame.meta.error);
-  orca.emitRaw(send({ meta: { kind: "circuit_breaker" } }));
-  assert.match((await reservedError).body, /reserved server fields/);
-  const observer = await f.connect(bus, "*");
-  const observerError = watch(observer, (frame) => frame.op === "sync" && !!frame.meta.error);
-  observer.send("muse", "no writer role");
-  assert.match((await observerError).body, /authenticated writer/);
-  assert.equal(bus.dag.latestCursor(), "1");
+  assert.equal(bus.store.latest, 6);
+  for (const after of [null, "0"]) {
+    const muse = await f.connect(bus, "muse", after);
+    const inbox: Letter[] = [];
+    muse.onLetter((l) => inbox.push(l));
+    assert.deepEqual(inbox.map((l) => l.seq), [2, 4, 5], "the withdrawn task (seq 1) is skipped");
+  }
+  const observer = await f.connect(bus, "*", null);
+  const all: Letter[] = [];
+  observer.onLetter((l) => all.push(l));
+  assert.deepEqual(all.map((l) => l.seq), [2, 3, 4, 5, 6]);
+  assert.equal(bus.store.get(task)?.seq, 1, "the withdrawn letter stays in the log and can still be replied to");
 });
 
-test("only the assigned bot can mark a task completed", async (t) => {
+test("a corrupt log is refused at startup instead of renumbered", async (t) => {
   const f = fixture(t);
-  const bus = await f.start();
-  const task = send({ from: "human" });
-  await bus.ingest(task);
-  const orca = await f.connect(bus, "orca");
-  const reject = watch(orca, (frame) => frame.op === "sync" && !!frame.meta.error);
-  orca.done("human", task.id, "not assigned", { thread: task.thread });
-  assert.match((await reject).body, /assigned peer/);
-  assert.equal(bus.dag.deriveStatus(task.thread, task.id), "running");
-  const human = await f.connect(bus, "human");
-  const muse = await f.connect(bus, "muse");
-  const done = watch(human, (frame) => frame.op === "done");
-  muse.done("human", task.id, "completed", { thread: task.thread });
-  assert.equal((await done).from, "muse");
-  assert.equal(bus.dag.deriveStatus(task.thread, task.id), "done");
+  const threads = join(f.baseDir, "threads");
+  mkdirSync(threads, { recursive: true });
+  const line = (seq: number, id = `m_${seq}`) => `${JSON.stringify({ id, ts: "", from: "human", to: "muse", thread: "x", replyTo: null, body: "", seq })}\n`;
+  for (const [content, error] of [
+    [line(1) + line(3), /not 1\.\.n/],
+    [line(1) + line(2, "m_1"), /Duplicate stored letter ID/],
+    [`${JSON.stringify({ id: "a", from: "h", to: "m", thread: "x", body: "" })}\n`, /has no seq/],
+  ] as const) {
+    writeFileSync(join(threads, "x.jsonl"), content);
+    await assert.rejects(f.start(), error);
+  }
 });
 
 test("a second kernel cannot write the same directory", async (t) => {
   const f = fixture(t);
   const bus = await f.start();
   await assert.rejects(f.start(), /Another botbus writer \(pid \d+\) holds/);
-  await bus.ingest(send());
-  assert.equal(bus.dag.latestCursor(), "1");
+  await stored(bus, "human", letter());
   await bus.close();
-  assert.equal((await f.start()).dag.latestCursor(), "1");
-});
-
-test("legacy files get a stable cursor prefix without rewriting their contents", async (t) => {
-  const f = fixture(t);
-  const legacyDir = join(f.baseDir, "threads");
-  mkdirSync(legacyDir);
-  const before = encodeFrameLine(send({ thread: "z" }));
-  const path = join(legacyDir, "z.jsonl");
-  writeFileSync(path, before);
-  let bus = await f.start();
-  const newFrame = send({ thread: "a" });
-  await bus.ingest(newFrame);
-  await bus.close();
-  bus = await f.start();
-  assert.equal(readFileSync(path, "utf8"), before);
-  assert.deepEqual(bus.dag.framesAfter("1").map((frame) => [frame.id, frameCursor(frame)]), [[newFrame.id, "2"]]);
+  assert.equal((await f.start()).store.latest, 1);
 });
 
 const posixOnly = { skip: process.platform === "win32" ? "Unix sockets and kill -9" : false };
@@ -270,9 +352,10 @@ test("serve clears a writer.lock and Unix socket left by a killed writer", posix
   assert.match(notes[1], new RegExp(`removed stale .*writer\\.lock left by pid ${pid}`));
   assert.match(readFileSync(join(f.baseDir, "writer.lock"), "utf8"), new RegExp(`^${process.pid}(?: |\\n)`));
   assert.equal(existsSync(join(f.baseDir, "writer.lock.break")), false);
-  const client = await f.connect(bus, "muse");
-  await bus.ingest(send());
-  await watch(client, () => true);
+  const client = await f.connect(bus, "muse", null);
+  const arriving = next(client);
+  await stored(bus, "human", letter());
+  await arriving;
   await bus.close();
   assert.equal(existsSync(join(f.baseDir, "writer.lock")), false);
 });
