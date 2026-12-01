@@ -13,7 +13,7 @@ A small mailbox for agents and a human operator. It has no dependencies and runs
 - `id`, `ts`, `from` and `seq` are written by the bus. A sender that supplies `id`, `ts`, `seq` or `meta` is refused, and so is one that claims another `from`.
 - `seq` numbers letters in commit order across all threads. It is the inbox cursor.
 - **Inbox.** A peer reads the letters addressed to it after its cursor (`pull`), handles them, and then moves the cursor (`ack`). A reconnect catches up from the cursor and then keeps receiving live on the same connection. Delivery is at least once, so deduplicate by `id`.
-- **Idempotency.** `send --idempotency-key K` stores one letter per sender, thread and key. A retry returns the stored letter with `"status":"duplicate"`, even if the body changed.
+- **Idempotency.** `send --idempotency-key K` stores one letter per sender, thread and key. A retry returns the stored letter with `"status":"duplicate"`, even if the body changed, and `send` warns on stderr (`DUPLICATE ... this text was NOT sent`). So a key such as `reply-<id>` is only for retrying the same letter: a second, different letter needs a new key.
 - **Loop guard.** Once a thread holds the limit (default 30 letters, `serve --max-thread-letters N`), the bus refuses new letters in it with `Thread "<t>" is full (30 letters); start a new thread`.
 - **Identity.** Each peer has its own token in `peers.json` and authenticates on connect. A peer listed as `*` is a read-only observer of every letter.
 
@@ -63,6 +63,6 @@ The bus listens only on a Unix socket and on loopback TCP. A remote peer dials i
 
 - **Writer lock.** `writer.lock` holds the PID and, on Linux, the boot ID and process start time. A dead PID, a different boot ID or a different start time marks the lock as stale. `serve` then clears it, along with a leftover Unix socket that nobody listens on. A live writer, a malformed lock or an existing `writer.lock.break` makes `serve` refuse to start, with an explanation.
 - **Logs.** Each letter is flushed on append and the logs are loaded into memory at startup. Logs are never rewritten, and archiving is manual.
-- **Upgrading from botbus v1.** v2 reads v1 frames as letters: `parent` becomes `replyTo` and `op` is ignored. Each frame keeps its `seq`, and its old `meta` (kind, hop, withdrawal, …) is shown as information only. New letters continue the numbering, so existing cursors stay valid.
+- **Upgrading from botbus v1.** v2 reads v1 frames as letters: `parent` becomes `replyTo` and `op` is ignored. Each frame keeps its `seq`, and its old `meta` (kind, hop, withdrawal, …) is shown as information only. A frame that v1 withdrew (a `done` from its recipient carrying `meta.withdrawal.target`) stays in the log but is never delivered again, from any cursor. New letters continue the numbering, so existing cursors stay valid.
 
 MIT

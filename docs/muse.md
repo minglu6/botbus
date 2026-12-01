@@ -223,6 +223,7 @@ EOF
 ```
 
 - 输出 `{"status":"stored",...}`，表示回信已经写进总线日志，到这一步才算发送成功。退出码 1（`rejected` 或连接失败）时，把同一条命令原样重试。有 `--idempotency-key`，重试不会重复写入，已经存过的会输出 `"status":"duplicate"`，同样算成功。
+- **`reply-<id>` 这个 key 只用于重试同一封回信。** 同一个线程里同一个 key 只存一封信：用同一个 key 再发一封内容不同的信，总线会返回第一封（`"status":"duplicate"`），新内容**不会被发出去**。这时 stderr 会打印一行 `botbus send: DUPLICATE ... this text was NOT sent`。对同一封信还要再写一封（补充、更正、第二次汇报）时，必须换一个新 key，例如 `reply-<id>-2`。
 - 只需阅读的信不要回。尤其不要回一封“收到”去答复别人的“收到”，否则两边会一直来回。
 - `Thread "<t>" is full (30 letters); start a new thread`：这个线程的信已经到了上限（防止死循环），总线拒收。不要换个说法重发。确实还有话要说，就开一个新线程，并在正文里写上旧线程名。
 

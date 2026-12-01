@@ -93,6 +93,8 @@ test("CLI send / pull / reply / ack over loopback TCP with a token file; the tok
   assert.equal(first.code, 0, first.stderr);
   assert.equal(JSON.parse(first.stdout).status, "stored");
   assert.deepEqual(JSON.parse(retry.stdout), { ...JSON.parse(first.stdout), status: "duplicate" });
+  assert.match(retry.stderr, /DUPLICATE - --idempotency-key reply-\S+ already stored letter .*NOT sent/);
+  assert.equal(first.stderr.includes("DUPLICATE"), false);
   assert.equal(f.bus.store.readThread("t1").length, 2, "the retried reply is stored once");
 
   assert.equal((await run(["ack", String(letter.seq)], muse)).code, 0);

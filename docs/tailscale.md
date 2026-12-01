@@ -94,14 +94,14 @@ tailscale serve status      # 应看到 tcp://gcp-us...:7777 -> tcp://127.0.0.1:
 
 ```sh
 orca terminal create --keep-open --title botbus-orca-bridge --command \
-  'BOTBUS_TOKEN_FILE=~/.botbus/orca.token node ~/workspace/botbus/botbus.ts orca-bridge --bot Blitzcrank --orca-bin /home/lightman/.config/orca/cli/bin/orca'
+  'BOTBUS_TOKEN_FILE=~/.botbus/orca.token node ~/workspace/botbus/botbus.ts orca-bridge --bot Blitzcrank --orca-bin ~/.config/orca/cli/bin/orca'
 ```
 
 发给 `orca` 的每封信都会进 Blitzcrank 的对话。同一个线程进同一个对话：第一次开一个新对话，之后复用（映射存在 `~/.botbus/cursors/orca-orca-bridge.chats.json`）；对话被关掉或已不存在时，自动再开一个。Orca 收下之后才推进游标，已投递的信按 `id` 记在 `orca-orca-bridge.delivered` 里，不会重复投递。
 
 参数：
 
-- `--orca-bin <path>`：orca CLI 的路径。`orca` 不在 PATH 里时要传，本机是 `/home/lightman/.config/orca/cli/bin/orca`。
+- `--orca-bin <path>`：orca CLI 的路径。`orca` 不在 PATH 里时要传，在 gcp-us 上是 `~/.config/orca/cli/bin/orca`。
 - `--orca-from <handle>`：不在 Orca 终端里运行时，指定发送方终端。
 - `BOTBUS_PEER`：桥接以哪个对端身份收信，默认 `orca`。mac-mini 上的 Jarvis 桥接用 `jarvis`，见下面 3e。
 

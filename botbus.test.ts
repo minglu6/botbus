@@ -231,7 +231,7 @@ test("botbus v1 logs load as letters: parent becomes replyTo, seq is kept, meta 
   const orcaInbox = await f.connect(bus, "orca", null);
   const orcaLetters: Letter[] = [];
   orcaInbox.onLetter((l) => orcaLetters.push(l));
-  // The withdrawn v1 task is not interpreted: the v1 withdrawal is just information on its letter.
+  // The v1 withdrawal stays on its done as information (the withdrawn task itself: see the next test).
   assert.deepEqual(orcaLetters.map((l) => [l.seq, l.meta?.auto]), [[1, undefined], [3, "cancel"]]);
   assert.equal(bus.store.get("k_6383fd3bf5fe01e5c8bfdaf3d84dedb2")?.to, "muse");
 
@@ -250,6 +250,44 @@ test("botbus v1 logs load as letters: parent becomes replyTo, seq is kept, meta 
   assert.equal(readFileSync(join(threads, "muse-hello-20261129.jsonl"), "utf8"), original["muse-hello-20261129"], "old lines are never rewritten");
   const newLine = JSON.parse(readFileSync(join(threads, "cancel-test-0730.jsonl"), "utf8").trim().split("\n")[2]);
   assert.deepEqual(Object.keys(newLine), ["id", "ts", "from", "to", "thread", "replyTo", "body", "seq"]);
+});
+
+test("letters withdrawn under botbus v1 are never delivered again, from any cursor", async (t) => {
+  const f = fixture(t);
+  const threads = join(f.baseDir, "threads");
+  mkdirSync(threads, { recursive: true });
+  // As in the real log: orca's task, orca's cancel (parent: the task), and muse's auto `done`
+  // (parent: the cancel) carrying the bus stamp meta.withdrawal.target = the task.
+  const task = "k_6383fd3bf5fe01e5c8bfdaf3d84dedb2";
+  const cancel = "k_ed19445da333cb80d95fbc4355db5a99";
+  const frame = (seq: number, id: string, from: string, to: string, op: string, parent: string | null, meta: object = {}) =>
+    ({ id, ts: "2026-11-30T07:30:00.000Z", thread: "cancel-test-0730", parent, from, to, op, body: `frame ${seq}`, refs: [],
+      meta: { ...meta, seq } });
+  const frames = [
+    frame(1, task, "orca", "muse", "send", null, { idempotencyKey: "ct-req", hop: 1 }),
+    frame(2, cancel, "orca", "muse", "send", task, { idempotencyKey: "ct-cancel", kind: "cancel", hop: 2 }),
+    frame(3, "k_82115a8b749e631b38e654aa00000000", "muse", "orca", "done", cancel,
+      { idempotencyKey: "auto-k_ed19", auto: "cancel", withdrawal: { v: 1, target: task, cancel } }),
+    // Not withdrawals: a stamp on a send, and a done by a peer the target was not sent to.
+    frame(4, "k_t2", "orca", "muse", "send", null),
+    frame(5, "k_s5", "orca", "muse", "send", "k_t2", { withdrawal: { v: 1, target: "k_t2", cancel: "x" } }),
+    frame(6, "k_d6", "human", "orca", "done", "k_t2", { withdrawal: { v: 1, target: "k_t2", cancel: "x" } }),
+  ];
+  writeFileSync(join(threads, "cancel-test-0730.jsonl"), frames.map((fr) => `${JSON.stringify(fr)}\n`).join(""));
+
+  const bus = await f.start();
+  assert.equal(bus.store.latest, 6);
+  for (const after of [null, "0"]) {
+    const muse = await f.connect(bus, "muse", after);
+    const inbox: Letter[] = [];
+    muse.onLetter((l) => inbox.push(l));
+    assert.deepEqual(inbox.map((l) => l.seq), [2, 4, 5], "the withdrawn task (seq 1) is skipped");
+  }
+  const observer = await f.connect(bus, "*", null);
+  const all: Letter[] = [];
+  observer.onLetter((l) => all.push(l));
+  assert.deepEqual(all.map((l) => l.seq), [2, 3, 4, 5, 6]);
+  assert.equal(bus.store.get(task)?.seq, 1, "the withdrawn letter stays in the log and can still be replied to");
 });
 
 test("a corrupt log is refused at startup instead of renumbered", async (t) => {

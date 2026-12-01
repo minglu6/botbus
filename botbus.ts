@@ -137,12 +137,15 @@ export class MailStore {
   private readonly threads = new Map<string, Letter[]>();
   private readonly byId = new Map<string, Letter>();
   private readonly ordered: Letter[] = [];
+  /** Letters that botbus v1 withdrew at their sender's request: kept in the log, never delivered. */
+  private readonly withdrawn = new Set<string>();
   private writeFailure?: Error;
 
   constructor(baseDir: string) {
     this.threadsDir = join(baseDir, "threads");
     mkdirSync(this.threadsDir, { recursive: true, mode: 0o700 });
     const loaded: Letter[] = [];
+    const withdrawals: Letter[] = [];
     for (const entry of readdirSync(this.threadsDir).sort()) {
       if (!entry.endsWith(".jsonl")) continue;
       const thread = entry.slice(0, -".jsonl".length);
@@ -151,12 +154,21 @@ export class MailStore {
         const letter = parseStoredLetter(line);
         if (letter.thread !== thread) throw new Error(`A letter in ${entry} names thread ${letter.thread}`);
         loaded.push(letter);
+        // A v1 withdrawal: the recipient's `done` carrying the bus stamp `meta.withdrawal.target`.
+        if (isRecord(letter.meta?.withdrawal) && (JSON.parse(line) as { op?: unknown }).op === "done") withdrawals.push(letter);
       }
     }
     loaded.sort((a, b) => a.seq - b.seq);
     for (const letter of loaded) {
       if (letter.seq !== this.ordered.length + 1) throw new Error(`Stored seqs are not 1..n (at ${letter.seq})`);
       this.index(letter);
+    }
+    for (const done of withdrawals) {
+      const target = this.byId.get(String((done.meta!.withdrawal as Record<string, unknown>).target));
+      // Only a request to the withdrawing peer, earlier in the same thread (as the v1 bus checked).
+      if (target && target.thread === done.thread && target.to === done.from && target.seq < done.seq) {
+        this.withdrawn.add(target.id);
+      }
     }
   }
 
@@ -192,12 +204,15 @@ export class MailStore {
     return stored;
   }
 
-  /** Letters after `cursor` in commit order: those to `peer`, or all of them for the observer `*`. */
+  /**
+   * Letters after `cursor` in commit order: those to `peer`, or all of them for the observer `*`.
+   * Letters withdrawn under botbus v1 are left out.
+   */
   public after(cursor: string | null, peer: string): Letter[] {
     const offset = cursorNumber(cursor);
     if (offset > this.ordered.length) throw new Error("Cursor is ahead of this store; use null to read from the start");
-    const letters = this.ordered.slice(offset);
-    return peer === "*" ? letters : letters.filter((letter) => letter.to === peer);
+    return this.ordered.slice(offset)
+      .filter((letter) => (peer === "*" || letter.to === peer) && !this.withdrawn.has(letter.id));
   }
 }
 
@@ -1027,8 +1042,10 @@ export function formatOrcaDelivery(letter: Letter, hint: ReplyHint): OrcaDeliver
     "  <your reply>",
     "  BOTBUS_EOF",
     "",
-    "It prints {\"status\":\"stored\",...} once the bus has the reply; the same command is safe to retry " +
-      "(it then prints \"duplicate\"). A receipt or report that asks for nothing needs no reply.",
+    "It prints {\"status\":\"stored\",...} once the bus has the reply. The key reply-<id> is only for retrying " +
+      "this same reply: a retry prints \"duplicate\" and stores nothing new. To write another, different letter " +
+      "about this one, use a new key (e.g. reply-<id>-2), or the bus returns the first reply and drops the new text. " +
+      "A receipt or report that asks for nothing needs no reply.",
   );
   return { subject, body: lines.join("\n"), letter };
 }
@@ -1474,6 +1491,10 @@ async function cliSend(args: string[]): Promise<number> {
   const out = result.status === "rejected" ? result
     : { status: result.status, id: result.letter.id, seq: result.letter.seq, thread: result.letter.thread, to: result.letter.to };
   process.stdout.write(`${JSON.stringify(out)}\n`);
+  if (result.status === "duplicate") {
+    process.stderr.write(`botbus send: DUPLICATE - --idempotency-key ${values["idempotency-key"]} already stored letter ` +
+      `${result.letter.id} (seq ${result.letter.seq}); this text was NOT sent. Fine for a retry; for a different letter use a new key.\n`);
+  }
   return result.status === "rejected" ? 1 : 0;
 }
 
