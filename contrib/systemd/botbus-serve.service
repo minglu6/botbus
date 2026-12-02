@@ -1,0 +1,28 @@
+# User unit for botbus serve only. Do not add an orca-bridge unit:
+# the bridge needs ORCA_TERMINAL_HANDLE and must run inside an Orca terminal.
+#
+#   mkdir -p ~/.config/systemd/user
+#   cp contrib/systemd/botbus-serve.service ~/.config/systemd/user/
+#   # Edit ExecStart if botbus.ts is not at %h/workspace/botbus
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now botbus-serve
+#
+# Bridge (Orca terminal, not systemd):
+#   BOTBUS_TOKEN_FILE=%h/.botbus/orca.token
+#   node %h/workspace/botbus/botbus.ts orca-bridge --bot Blitzcrank \
+#     --orca-bin /home/lightman/.config/orca/cli/bin/orca
+
+[Unit]
+Description=botbus mailbox serve
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/env node %h/workspace/botbus/botbus.ts serve %h/.botbus --tcp 127.0.0.1:7777
+WorkingDirectory=%h/workspace/botbus
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

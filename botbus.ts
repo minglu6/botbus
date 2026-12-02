@@ -75,6 +75,44 @@ export type SendResult =
 const SAFE_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
 const CURSOR_RE = /^(0|[1-9][0-9]*)$/;
 export const DEFAULT_MAX_THREAD_LETTERS = 30;
+/** Hello must arrive within this window; afterwards the connection stays open. */
+export const UNAUTH_TIMEOUT_MS = 2_000;
+export const UNAUTH_MAX_LINE_BYTES = 8 * 1024;
+export const AUTH_MAX_LINE_BYTES = 1024 * 1024;
+/** Unix + TCP sockets combined. */
+export const MAX_CONNECTIONS = 32;
+export const MAX_BODY_BYTES = 1024 * 1024;
+export const MAX_REFS = 32;
+export const MAX_REF_BYTES = 2 * 1024;
+export const MAX_THREAD_FILES = 4096;
+/** After a timed-out `orca` child is sent SIGTERM, wait this long then SIGKILL. */
+export const ORCA_SIGKILL_AFTER_MS = 2_000;
+export const LAST_HELLO_DIR = "last-hello";
+
+export function lastHelloPath(baseDir: string, peer: string): string {
+  if (!SAFE_ID_RE.test(peer) && peer !== "*") throw new Error(`Invalid peer id for last-hello: ${peer}`);
+  return join(baseDir, LAST_HELLO_DIR, `${peer}.json`);
+}
+
+/** Owner rwx only. Existing directories are not chmod'd; serve refuses instead. */
+export function assertPrivateDir(path: string, what = "Data directory"): void {
+  if (process.platform === "win32") return;
+  const st = statSync(path);
+  if (!st.isDirectory()) throw new Error(`${what} ${path} is not a directory`);
+  if ((st.mode & 0o777) !== 0o700) {
+    throw new Error(`${what} ${path} must be chmod 0700 (got 0${(st.mode & 0o777).toString(8)})`);
+  }
+}
+
+/** Group/other bits must be zero. Existing files are not chmod'd; the caller refuses instead. */
+export function assertSecretFile(path: string, what = "Secret file"): void {
+  if (process.platform === "win32") return;
+  const st = statSync(path);
+  if (!st.isFile()) throw new Error(`${what} ${path} is not a regular file`);
+  if ((st.mode & 0o077) !== 0) {
+    throw new Error(`${what} ${path} must not be readable by group or others (chmod 600)`);
+  }
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -146,8 +184,13 @@ export class MailStore {
     mkdirSync(this.threadsDir, { recursive: true, mode: 0o700 });
     const loaded: Letter[] = [];
     const withdrawals: Letter[] = [];
+    let threadFiles = 0;
     for (const entry of readdirSync(this.threadsDir).sort()) {
       if (!entry.endsWith(".jsonl")) continue;
+      threadFiles += 1;
+      if (threadFiles > MAX_THREAD_FILES) {
+        throw new Error(`More than ${MAX_THREAD_FILES} thread files in ${this.threadsDir}`);
+      }
       const thread = entry.slice(0, -".jsonl".length);
       for (const line of readFileSync(join(this.threadsDir, entry), "utf8").split("\n")) {
         if (!line.trim()) continue;
@@ -183,6 +226,8 @@ export class MailStore {
 
   public get latest(): number { return this.ordered.length; }
 
+  public get threadCount(): number { return this.threads.size; }
+
   public get(id: string): Letter | undefined { return this.byId.get(id); }
 
   public readThread(thread: string): readonly Letter[] { return this.threads.get(thread) ?? []; }
@@ -191,6 +236,9 @@ export class MailStore {
   public append(letter: Omit<Letter, "seq">): Letter {
     if (this.writeFailure) throw this.writeFailure;
     if (!SAFE_ID_RE.test(letter.thread)) throw new Error("Unsafe thread name");
+    if (!this.threads.has(letter.thread) && this.threads.size >= MAX_THREAD_FILES) {
+      throw new Error(`The bus already holds ${MAX_THREAD_FILES} thread files; archive old threads before starting a new one`);
+    }
     const stored: Letter = { ...letter, seq: this.ordered.length + 1 };
     try {
       appendFileSync(join(this.threadsDir, `${letter.thread}.jsonl`), `${JSON.stringify(stored)}\n`,
@@ -327,6 +375,13 @@ function tcpAddress(endpoint: string): { host: string; port: number } {
   return { host, port };
 }
 
+interface LivePeer {
+  socket: Socket;
+  /** Live letters are held here until hello replay and `ready` have been written. */
+  buffering: boolean;
+  buffered: Letter[];
+}
+
 export class BotBusKernel {
   public readonly endpoint: string;
   /** Every endpoint this kernel listens on; `endpoint` is the first. */
@@ -336,7 +391,9 @@ export class BotBusKernel {
   private readonly lockPath: string;
   private readonly log: (message: string) => void;
   private readonly tokenHashes = new Map<string, Buffer>();
-  private readonly listeners = new Map<string, Set<Socket>>();
+  /** Equal-length stand-in so unknown-peer hellos still do a timing-safe compare. */
+  private readonly dummyTokenHash = randomBytes(32);
+  private readonly listeners = new Map<string, Set<LivePeer>>();
   private readonly sockets = new Set<Socket>();
   private data: MailStore | null = null;
   private readonly servers: Server[] = [];
@@ -383,6 +440,7 @@ export class BotBusKernel {
   public async start(): Promise<void> {
     if (this.lockHeld || this.closing) throw new Error("Bus is already started or closed");
     mkdirSync(this.baseDir, { recursive: true, mode: 0o700 });
+    assertPrivateDir(this.baseDir);
     await this.acquireLock();
     try {
       this.data = new MailStore(this.baseDir);
@@ -538,68 +596,181 @@ export class BotBusKernel {
   }
 
   private handleConnection(socket: Socket): void {
+    if (this.sockets.size >= MAX_CONNECTIONS) {
+      this.log(`refusing connection: already ${MAX_CONNECTIONS} open (unix+tcp)`);
+      socket.destroy();
+      return;
+    }
     this.sockets.add(socket);
     let peer: string | undefined;
-    const rl = createInterface({ input: socket, crlfDelay: Infinity });
-    const timeout = setTimeout(() => socket.destroy(), 5000);
+    let buf = Buffer.alloc(0);
+    let processing = false;
+    const timeout = setTimeout(() => socket.destroy(), UNAUTH_TIMEOUT_MS);
     timeout.unref();
-    rl.on("error", () => socket.destroy());
     socket.on("error", () => socket.destroy());
     socket.on("close", () => {
       clearTimeout(timeout);
       this.sockets.delete(socket);
-      if (peer !== undefined) this.listeners.get(peer)?.delete(socket);
+      if (peer !== undefined) {
+        const set = this.listeners.get(peer);
+        if (set) {
+          for (const live of set) if (live.socket === socket) set.delete(live);
+          if (set.size === 0) this.listeners.delete(peer);
+        }
+      }
     });
     const write = (message: Record<string, unknown>) => { if (!socket.destroyed) socket.write(`${JSON.stringify(message)}\n`); };
-    rl.on("line", (line: string) => {
-      if (!line.trim()) return;
-      void this.enqueue(() => {
-        if (socket.destroyed) return;
-        let message: Record<string, unknown> | undefined;
-        try {
-          const parsed: unknown = JSON.parse(line);
-          if (!isRecord(parsed)) throw new Error("Each line must be a JSON object");
-          message = parsed;
-          if (peer === undefined) {
-            if (message.type !== "hello") throw new Error("Say hello first");
-            peer = this.hello(message, socket);
-            clearTimeout(timeout);
-            return;
-          }
-          if (message.type !== "send") throw new Error("Unknown request; send letters with type \"send\"");
-          if (peer === "*") throw new Error("The read-only observer cannot send");
-          const { letter, duplicate } = this.accept(peer, message);
-          write({ type: "sent", req: message.req, duplicate, letter });
-        } catch (error) {
-          const req = typeof message?.req === "string" ? message.req : undefined;
-          write({ type: "error", ...(req !== undefined ? { req } : {}), error: error instanceof Error ? error.message : String(error) });
-          if (peer === undefined) socket.end();
-        }
+    const oversize = (limit: number) => {
+      this.log(peer === undefined
+        ? `dropping unauthenticated connection: line exceeds ${limit} bytes`
+        : `dropping connection from ${peer}: line exceeds ${limit} bytes`);
+      write({ type: "error", error: `line exceeds ${limit} bytes` });
+      socket.destroySoon();
+    };
+    const pump = (): void => {
+      if (processing || socket.destroyed) return;
+      const limit = peer === undefined ? UNAUTH_MAX_LINE_BYTES : AUTH_MAX_LINE_BYTES;
+      const nl = buf.indexOf(0x0a);
+      if (nl === -1) {
+        if (buf.length > limit) oversize(limit);
+        return;
+      }
+      if (nl > limit) {
+        oversize(limit);
+        return;
+      }
+      let lineBuf = buf.subarray(0, nl);
+      buf = buf.subarray(nl + 1);
+      if (lineBuf.length && lineBuf[lineBuf.length - 1] === 0x0d) lineBuf = lineBuf.subarray(0, -1);
+      const line = lineBuf.toString("utf8");
+      if (!line.trim()) {
+        pump();
+        return;
+      }
+      processing = true;
+      void this.dispatchLine(socket, line, {
+        peer: () => peer,
+        setPeer: (id) => { peer = id; clearTimeout(timeout); },
+        write,
+      }).then(() => {
+        processing = false;
+        pump();
       });
+    };
+    socket.on("data", (chunk: Buffer) => {
+      if (socket.destroyed) return;
+      buf = buf.length ? Buffer.concat([buf, chunk]) : Buffer.from(chunk);
+      pump();
     });
   }
 
-  /** Authenticates; with `after`, writes the inbox after it and registers the socket for live letters. */
-  private hello(message: Record<string, unknown>, socket: Socket): string {
+  /**
+   * Unauthenticated lines are parsed and compared here, not on the global enqueue.
+   * Hello snapshot+listener registration is a short enqueue; inbox bytes are written after it returns.
+   */
+  private async dispatchLine(
+    socket: Socket,
+    line: string,
+    ctx: {
+      peer: () => string | undefined;
+      setPeer: (id: string) => void;
+      write: (message: Record<string, unknown>) => void;
+    },
+  ): Promise<void> {
+    let message: Record<string, unknown> | undefined;
+    try {
+      if (socket.destroyed) return;
+      const parsed: unknown = JSON.parse(line);
+      if (!isRecord(parsed)) throw new Error("Each line must be a JSON object");
+      message = parsed;
+      const peer = ctx.peer();
+      if (peer === undefined) {
+        if (message.type !== "hello") throw new Error("Say hello first");
+        await this.hello(message, socket, ctx);
+        return;
+      }
+      await this.enqueue(() => {
+        if (socket.destroyed) return;
+        if (message!.type !== "send") throw new Error("Unknown request; send letters with type \"send\"");
+        if (peer === "*") throw new Error("The read-only observer cannot send");
+        const { letter, duplicate } = this.accept(peer, message!);
+        ctx.write({ type: "sent", req: message!.req, duplicate, letter });
+      });
+    } catch (error) {
+      const req = typeof message?.req === "string" ? message.req : undefined;
+      ctx.write({ type: "error", ...(req !== undefined ? { req } : {}), error: error instanceof Error ? error.message : String(error) });
+      if (ctx.peer() === undefined) socket.end();
+    }
+  }
+
+  /** Timing-safe compare against the peer's hash, or a dummy hash of the same length if the peer is unknown. */
+  private authenticate(message: Record<string, unknown>): string {
     const { peer, token } = message;
-    const expected = typeof peer === "string" ? this.tokenHashes.get(peer) : undefined;
-    if (!expected || typeof token !== "string" || !timingSafeEqual(expected, tokenHash(token))) {
+    const provided = typeof token === "string" ? tokenHash(token) : Buffer.alloc(32);
+    const known = typeof peer === "string" ? this.tokenHashes.get(peer) : undefined;
+    const expected = known ?? this.dummyTokenHash;
+    const match = timingSafeEqual(provided, expected);
+    if (!match || known === undefined || typeof peer !== "string") {
       throw new Error("Peer authentication failed");
     }
-    const id = peer as string;
-    let replayed = 0;
-    if ("after" in message) {
-      const after = message.after;
-      if (after !== null && typeof after !== "string") throw new Error("Invalid cursor");
-      const inbox = this.store.after(after, id);
-      for (const letter of inbox) socket.write(`${JSON.stringify({ type: "letter", letter })}\n`);
-      replayed = inbox.length;
-      let set = this.listeners.get(id);
-      if (!set) this.listeners.set(id, set = new Set());
-      set.add(socket);
+    return peer;
+  }
+
+  private addLiveListener(peer: string, socket: Socket, buffering: boolean): LivePeer {
+    let set = this.listeners.get(peer);
+    if (!set) this.listeners.set(peer, set = new Set());
+    const live: LivePeer = { socket, buffering, buffered: [] };
+    set.add(live);
+    return live;
+  }
+
+  private releaseLiveBuffer(peer: string, socket: Socket): void {
+    for (const live of this.listeners.get(peer) ?? []) {
+      if (live.socket !== socket) continue;
+      const frame = (letter: Letter) => `${JSON.stringify({ type: "letter", letter })}\n`;
+      for (const letter of live.buffered) {
+        if (!socket.destroyed) socket.write(frame(letter));
+      }
+      live.buffered.length = 0;
+      live.buffering = false;
     }
-    socket.write(`${JSON.stringify({ type: "ready", latest: String(this.store.latest), replayed })}\n`);
-    return id;
+  }
+
+  private recordLastHello(peer: string, after: string | null): void {
+    const dir = join(this.baseDir, LAST_HELLO_DIR);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const path = lastHelloPath(this.baseDir, peer);
+    const tmp = `${path}.tmp-${process.pid}`;
+    writeFileSync(tmp, `${JSON.stringify({ ts: new Date().toISOString(), after })}\n`, { mode: 0o600, flush: true });
+    renameSync(tmp, path);
+  }
+
+  /**
+   * Authenticates outside the enqueue. With `after`, snapshots the inbox and registers the socket
+   * under the enqueue, then writes the inbox after the lock is released.
+   */
+  private async hello(
+    message: Record<string, unknown>,
+    socket: Socket,
+    ctx: { setPeer: (id: string) => void; write: (message: Record<string, unknown>) => void },
+  ): Promise<void> {
+    const id = this.authenticate(message);
+    const wantInbox = "after" in message;
+    const after = message.after;
+    if (wantInbox && after !== null && typeof after !== "string") throw new Error("Invalid cursor");
+    const snapshot = await this.enqueue(() => {
+      if (socket.destroyed) return undefined;
+      const inbox = wantInbox ? this.store.after(after as string | null, id) : [];
+      const latest = String(this.store.latest);
+      if (wantInbox) this.addLiveListener(id, socket, true);
+      this.recordLastHello(id, wantInbox ? (after as string | null) : null);
+      return { inbox, latest, replayed: inbox.length };
+    });
+    if (!snapshot || socket.destroyed) return;
+    ctx.setPeer(id);
+    for (const letter of snapshot.inbox) ctx.write({ type: "letter", letter });
+    ctx.write({ type: "ready", latest: snapshot.latest, replayed: snapshot.replayed });
+    if (wantInbox) await this.enqueue(() => this.releaseLiveBuffer(id, socket));
   }
 
   /** Validates and stores one letter from an authenticated sender. Runs serially with every other write. */
@@ -614,9 +785,26 @@ export class BotBusKernel {
     if (typeof thread !== "string" || !SAFE_ID_RE.test(thread)) throw new Error("thread must be 1-128 characters of [a-zA-Z0-9._-]");
     if (typeof to !== "string" || to === "*" || !this.tokenHashes.has(to)) throw new Error(`Unknown recipient "${String(to).slice(0, 128)}"`);
     if (typeof body !== "string") throw new Error("body must be a string");
+    if (Buffer.byteLength(body, "utf8") > MAX_BODY_BYTES) {
+      this.log(`refusing letter from ${from}: body exceeds ${MAX_BODY_BYTES} bytes`);
+      throw new Error(`body exceeds ${MAX_BODY_BYTES} bytes`);
+    }
     if (replyTo !== null && typeof replyTo !== "string") throw new Error("replyTo must be a letter ID or null");
     if (input.refs !== undefined && (!Array.isArray(input.refs) || !input.refs.every((ref) => typeof ref === "string"))) {
       throw new Error("refs must be a list of strings");
+    }
+    const refs = input.refs as string[] | undefined;
+    if (refs !== undefined) {
+      if (refs.length > MAX_REFS) {
+        this.log(`refusing letter from ${from}: refs exceed ${MAX_REFS} entries`);
+        throw new Error(`refs must have at most ${MAX_REFS} entries`);
+      }
+      for (const ref of refs) {
+        if (Buffer.byteLength(ref, "utf8") > MAX_REF_BYTES) {
+          this.log(`refusing letter from ${from}: a ref exceeds ${MAX_REF_BYTES} bytes`);
+          throw new Error(`each ref must be at most ${MAX_REF_BYTES} bytes`);
+        }
+      }
     }
     if (key !== undefined && (typeof key !== "string" || !key || key.length > 200)) throw new Error("key must be 1-200 characters");
     const id = key === undefined ? newLetterId() : keyedLetterId(from, thread, key);
@@ -626,15 +814,23 @@ export class BotBusKernel {
       throw new Error("replyTo must name an existing letter in the same thread");
     }
     if (this.store.readThread(thread).length >= this.maxThreadLetters) {
+      this.log(`refusing letter from ${from}: thread "${thread}" is full (${this.maxThreadLetters} letters)`);
       throw new Error(`Thread "${thread}" is full (${this.maxThreadLetters} letters); start a new thread`);
     }
-    const refs = input.refs as string[] | undefined;
+    if (this.store.readThread(thread).length === 0 && this.store.threadCount >= MAX_THREAD_FILES) {
+      this.log(`refusing letter from ${from}: already ${MAX_THREAD_FILES} thread files`);
+      throw new Error(`The bus already holds ${MAX_THREAD_FILES} thread files; archive old threads before starting a new one`);
+    }
     const letter = this.store.append({
       id, ts: new Date().toISOString(), from, to, thread, replyTo, body, ...(refs?.length ? { refs: [...refs] } : {}),
     });
     const line = `${JSON.stringify({ type: "letter", letter })}\n`;
-    for (const peer of [to, "*"]) {
-      for (const socket of this.listeners.get(peer) ?? []) if (!socket.destroyed) socket.write(line);
+    for (const dest of [to, "*"]) {
+      for (const live of this.listeners.get(dest) ?? []) {
+        if (live.socket.destroyed) continue;
+        if (live.buffering) live.buffered.push(letter);
+        else live.socket.write(line);
+      }
     }
     return { letter, duplicate: false };
   }
@@ -1069,16 +1265,93 @@ function runOrca(bin: string, args: string[], stdin: string, timeoutMs: number):
     child.stdout.on("data", (chunk) => { if (out.length < 1 << 20) out += chunk; });
     child.stderr.on("data", (chunk) => { if (err.length < 65536) err += chunk; });
     child.stdin.on("error", () => {});
-    const timer = setTimeout(() => child.kill("SIGTERM"), timeoutMs);
-    child.once("error", (error) => { clearTimeout(timer); rej(error); });
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const timer = setTimeout(() => {
+      child.kill("SIGTERM");
+      killTimer = setTimeout(() => child.kill("SIGKILL"), ORCA_SIGKILL_AFTER_MS);
+    }, timeoutMs);
+    child.once("error", (error) => {
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      rej(error);
+    });
     child.once("close", (code, signal) => {
       clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
       let json: unknown;
       try { json = JSON.parse(out); } catch { /* non-JSON output: rely on the exit code */ }
       res({ code, signal, out, err, json });
     });
     child.stdin.end(stdin);
   });
+}
+
+/** Resolves the orca executable the same way the bridge CLI does. */
+export function resolveOrcaBin(bin?: string, env: Env = process.env): string {
+  return bin || env.BOTBUS_ORCA_BIN || env.ORCA_CLI_COMMAND || "orca";
+}
+
+/** Fails if `bin` cannot be spawned or `bin --help` does not exit 0. */
+export async function assertOrcaBin(bin: string, timeoutMs = 10_000): Promise<void> {
+  if (!bin) throw new Error("orca bin path is empty");
+  let run: OrcaRun;
+  try {
+    run = await runOrca(bin, ["--help"], "", timeoutMs);
+  } catch (error) {
+    throw new Error(`orca bin is not executable: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (run.code !== 0) {
+    throw new Error(`orca bin --help failed (exit ${run.code ?? run.signal})`);
+  }
+}
+
+/**
+ * Exclusive PID lock. A live holder is refused; a dead PID is unlinked and the lock is taken.
+ * Malformed lock files are not guessed at.
+ */
+export function acquirePidLock(path: string, what: string): { path: string; release(): void } {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const record = `${process.pid}\n`;
+  const create = (): void => {
+    writeFileSync(path, record, { mode: 0o600, flag: "wx" });
+  };
+  try {
+    create();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    let text: string;
+    try {
+      text = readFileSync(path, "utf8");
+    } catch (readError) {
+      if ((readError as NodeJS.ErrnoException).code !== "ENOENT") throw readError;
+      create();
+      return { path, release: () => releasePidLock(path, record) };
+    }
+    const match = /^([1-9][0-9]{0,9})\n?$/.exec(text);
+    const pid = match ? Number(match[1]) : NaN;
+    if (!match || pid > 0x7fffffff) {
+      throw new Error(`${path} does not hold a process ID; remove it only if no ${what} is running`);
+    }
+    if (processAlive(pid)) {
+      throw new Error(`Another ${what} (pid ${pid}) holds ${path}; stop it first`);
+    }
+    unlinkSync(path);
+    try {
+      create();
+    } catch (retry) {
+      if ((retry as NodeJS.ErrnoException).code === "EEXIST") {
+        throw new Error(`${path} was taken while recovering a stale lock; try again`);
+      }
+      throw retry;
+    }
+  }
+  return { path, release: () => releasePidLock(path, record) };
+}
+
+function releasePidLock(path: string, record: string): void {
+  const current = readFileSync(path, "utf8");
+  if (current !== record) throw new Error(`${path} changed; not releasing`);
+  unlinkSync(path);
 }
 
 const ORCA_CHAT_GONE_RE = /bot_chat_not_found|bot_chat_closed|has no chat|chat (?:is )?closed|takes no mail/i;
@@ -1094,7 +1367,7 @@ const ORCA_SESSION_HANDLE_RE = /^orca_session_id:([A-Za-z0-9-]{8,128})$/;
  * never maps a thread to a wrong chat; it just keeps opening new ones.
  */
 export function orcaCliDeliver(opts: OrcaCliOptions): OrcaDeliver {
-  const bin = opts.bin ?? process.env.BOTBUS_ORCA_BIN ?? process.env.ORCA_CLI_COMMAND ?? "orca";
+  const bin = resolveOrcaBin(opts.bin);
   const timeoutMs = opts.timeoutMs ?? 60_000;
   const failure = (run: OrcaRun) => {
     const error = (run.json as { error?: { code?: unknown; message?: unknown } } | undefined)?.error;
@@ -1181,6 +1454,8 @@ export interface OrcaBridgeOptions {
   dedupeFile?: string;
   /** The `thread -> chat` map (default `cursors/<peer>-orca-bridge.chats.json`). */
   chatMapFile?: string;
+  /** Exclusive lock (default `cursors/<peer>-orca-bridge.lock`). A second instance is refused. */
+  lockFile?: string;
   replyHint?: Partial<ReplyHint>;
   once?: boolean;
   signal?: AbortSignal;
@@ -1209,6 +1484,19 @@ function loadDedupe(path: string): Set<string> {
 export async function runOrcaBridge(opts: OrcaBridgeOptions): Promise<{ handled: number }> {
   const { config } = opts;
   const file = (suffix: string) => join(config.home, "cursors", `${config.peer}-orca-bridge.${suffix}`);
+  const lock = acquirePidLock(opts.lockFile ?? file("lock"), `orca-bridge for peer ${config.peer}`);
+  try {
+    return await runOrcaBridgeHeld(opts, file);
+  } finally {
+    lock.release();
+  }
+}
+
+async function runOrcaBridgeHeld(
+  opts: OrcaBridgeOptions,
+  file: (suffix: string) => string,
+): Promise<{ handled: number }> {
+  const { config } = opts;
   const cursorFile = opts.cursorFile ?? file("cursor");
   const dedupeFile = opts.dedupeFile ?? file("delivered");
   mkdirSync(dirname(dedupeFile), { recursive: true, mode: 0o700 });
@@ -1278,14 +1566,52 @@ export interface ForwarderOptions {
   /** Dial through an HTTP proxy that supports `CONNECT` (e.g. a platform tunnel proxy). */
   httpProxy?: string;
   /**
-   * Run this shell command per connection and pipe the connection through its stdin/stdout (like
-   * ssh's ProxyCommand). `{host}` and `{port}` are replaced with the target, shell-quoted.
+   * Executable plus arguments (no shell). `{host}` and `{port}` are replaced in each argument.
+   * Quote paths that contain spaces the same way a POSIX shell would.
    */
   connectCmd?: string;
   tailscaleBin?: string;
   /** `tailscale --socket=<path>` for a userspace tailscaled with its own socket. */
   tailscaleSocket?: string;
   log?: (message: string) => void;
+}
+
+/**
+ * Splits a connect command into argv. Quotes work like POSIX (no expansion). Unmatched quotes throw.
+ */
+export function splitConnectArgv(input: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (quote) {
+      if (ch === quote) { quote = null; continue; }
+      if (quote === '"' && ch === "\\" && i + 1 < input.length) { cur += input[++i]!; continue; }
+      cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if (ch === "\\" && i + 1 < input.length) { cur += input[++i]!; continue; }
+    if (/\s/.test(ch)) {
+      if (cur) { out.push(cur); cur = ""; }
+      continue;
+    }
+    cur += ch;
+  }
+  if (quote) throw new Error("connect command has an unmatched quote");
+  if (cur) out.push(cur);
+  return out;
+}
+
+/** Tokenize `cmd`, then replace `{host}` / `{port}` in each argument. Does not invoke a shell. */
+export function parseConnectCmd(cmd: string, host: string, port: number | string): { bin: string; args: string[] } {
+  const tokens = splitConnectArgv(cmd);
+  if (tokens.length === 0) throw new Error("connect command is empty");
+  const replaced = tokens.map((tok) => tok.replaceAll("{host}", host).replaceAll("{port}", String(port)));
+  const bin = replaced[0];
+  if (!bin) throw new Error("connect command has no executable");
+  return { bin, args: replaced.slice(1) };
 }
 
 function hostPort(value: string, what: string): { host: string; port: number } {
@@ -1400,12 +1726,15 @@ export async function startForwarder(opts: ForwarderOptions): Promise<{ port: nu
       return;
     }
     const label = opts.connectCmd ? "connect-cmd" : "tailscale nc";
-    const child = opts.connectCmd
-      ? spawn(opts.connectCmd.replace(/\{host\}/g, shQuote(target.host)).replace(/\{port\}/g, String(target.port)),
-        { shell: true, stdio: ["pipe", "pipe", "pipe"] })
-      : spawn(opts.tailscaleBin ?? "tailscale",
+    let child;
+    if (opts.connectCmd) {
+      const parsed = parseConnectCmd(opts.connectCmd, target.host, target.port);
+      child = spawn(parsed.bin, parsed.args, { stdio: ["pipe", "pipe", "pipe"] });
+    } else {
+      child = spawn(opts.tailscaleBin ?? "tailscale",
         [...(opts.tailscaleSocket ? [`--socket=${opts.tailscaleSocket}`] : []), "nc", target.host, String(target.port)],
         { stdio: ["pipe", "pipe", "pipe"] });
+    }
     const stop = () => { local.destroy(); child.kill(); };
     live.add(stop);
     child.once("error", (error) => { log(`forward failed: ${error.message}`); local.destroy(); });
@@ -1541,6 +1870,8 @@ async function cliOrcaBridge(args: string[]): Promise<number> {
   const config = resolvePeerConfig({ ...values, peer: values.peer ?? env.BOTBUS_PEER ?? "orca" });
   const bot = values.bot ?? env.BOTBUS_ORCA_BOT;
   if (!bot) throw new Error("Set the bot name with --bot or BOTBUS_ORCA_BOT (e.g. Blitzcrank)");
+  const bin = resolveOrcaBin(values["orca-bin"], env);
+  await assertOrcaBin(bin);
   const from = values["orca-from"] ?? env.BOTBUS_ORCA_FROM;
   if (!from && !env.ORCA_TERMINAL_HANDLE) {
     throw new Error("orca needs a sender terminal: run the bridge inside an Orca terminal (ORCA_TERMINAL_HANDLE) " +
@@ -1550,7 +1881,7 @@ async function cliOrcaBridge(args: string[]): Promise<number> {
   log(`relaying ${config.peer} letters from ${config.endpoint} to bot:${bot}, one chat per thread`);
   await runOrcaBridge({
     config, once: values.once, log, signal: abortOnSignals(),
-    deliver: orcaCliDeliver({ bot, from, bin: values["orca-bin"] }),
+    deliver: orcaCliDeliver({ bot, from, bin }),
   });
   return 0;
 }
@@ -1643,6 +1974,12 @@ async function cliServe(args: string[]): Promise<void> {
   const [arg1, arg2] = positionals;
   const baseDir = resolve(arg1 ?? botbusHome());
   const credentialsFile = resolve(arg2 ?? join(baseDir, "peers.json"));
+  mkdirSync(baseDir, { recursive: true, mode: 0o700 });
+  assertPrivateDir(baseDir);
+  assertSecretFile(credentialsFile, "Peer credential file");
+  for (const name of readdirSync(baseDir)) {
+    if (name.endsWith(".token")) assertSecretFile(join(baseDir, name), "Token file");
+  }
   const source = readFileSync(credentialsFile, "utf8");
   let peerTokens: Record<string, string>;
   try { peerTokens = JSON.parse(source); } catch {

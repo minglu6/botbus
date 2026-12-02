@@ -70,7 +70,21 @@ chmod 600 "$BOTBUS_HOME"/*.token
 
 ### 3b. 启动总线（loopback TCP + Unix socket）
 
-在 Orca 里开一个保持打开的终端运行总线。不要做成 systemd 服务。下面的 `orca terminal create` 要在 botbus 工作区的 Orca 终端里执行；在别处执行时，加上 `--worktree path:$HOME/workspace/botbus`。
+`serve` 可以放在用户级 systemd 里（模板：仓库 `contrib/systemd/botbus-serve.service`）。**不要**把 `orca-bridge` 做成 systemd 服务：桥接必须跑在 Orca 终端里，见 3d。
+
+数据目录必须是 `0700`，`peers.json` 和 `*.token` 不能有 group/other 权限，否则 `serve` 拒绝启动。
+
+用户单元：
+
+```sh
+mkdir -p ~/.config/systemd/user
+cp contrib/systemd/botbus-serve.service ~/.config/systemd/user/
+# 若 botbus.ts 不在 ~/workspace/botbus，先改单元里的 ExecStart
+systemctl --user daemon-reload
+systemctl --user enable --now botbus-serve
+```
+
+也可以在 Orca 里开一个保持打开的终端运行总线。下面的 `orca terminal create` 要在 botbus 工作区的 Orca 终端里执行；在别处执行时，加上 `--worktree path:$HOME/workspace/botbus`。
 
 ```sh
 orca terminal create --keep-open --title botbus-serve \
@@ -78,6 +92,8 @@ orca terminal create --keep-open --title botbus-serve \
 ```
 
 一个线程最多 30 封信，之后总线拒收新信（防止两个机器人无限来回）。要改上限，加 `--max-thread-letters N`。
+
+对端每次 hello 会写入 `~/.botbus/last-hello/<peer>.json`（权限 0600，字段 `ts`、`after`，不含 token）。健康检查读这个文件即可，不要发探测信。
 
 ### 3c. 把端口暴露给 tailnet
 
@@ -90,11 +106,11 @@ tailscale serve status      # 应看到 tcp://gcp-us...:7777 -> tcp://127.0.0.1:
 
 ### 3d. 启动 Orca 桥接
 
-桥接**必须在 Orca 终端里运行**。原因是 `orca orchestration send` 需要一个发送方终端：它从 `ORCA_TERMINAL_HANDLE` 读取，或者从 `--from <终端 handle>` 读取。普通进程里两者都没有，会报 `no_active_sender_terminal`。在 Orca 终端里运行时，这个环境变量会被自动继承：
+桥接**必须在 Orca 终端里运行，不要做成 systemd 服务**。原因是 `orca orchestration send` 需要一个发送方终端：它从 `ORCA_TERMINAL_HANDLE` 读取，或者从 `--from <终端 handle>` 读取。普通进程里两者都没有，会报 `no_active_sender_terminal`。在 Orca 终端里运行时，这个环境变量会被自动继承。`--orca-bin` 必须指向本机 Orca CLI（gcp-us 上是 `/home/lightman/.config/orca/cli/bin/orca`）；启动时会对该二进制跑一次 `--help`，失败则直接退出。token 只从 `BOTBUS_TOKEN_FILE` 读：
 
 ```sh
 orca terminal create --keep-open --title botbus-orca-bridge --command \
-  'BOTBUS_TOKEN_FILE=~/.botbus/orca.token node ~/workspace/botbus/botbus.ts orca-bridge --bot Blitzcrank --orca-bin ~/.config/orca/cli/bin/orca'
+  'BOTBUS_TOKEN_FILE=~/.botbus/orca.token node ~/workspace/botbus/botbus.ts orca-bridge --bot Blitzcrank --orca-bin /home/lightman/.config/orca/cli/bin/orca'
 ```
 
 发给 `orca` 的每封信都会进 Blitzcrank 的对话。同一个线程进同一个对话：第一次开一个新对话，之后复用（映射存在 `~/.botbus/cursors/orca-orca-bridge.chats.json`）；对话被关掉或已不存在时，自动再开一个。Orca 收下之后才推进游标，已投递的信按 `id` 记在 `orca-orca-bridge.delivered` 里，不会重复投递。
@@ -111,8 +127,10 @@ orca terminal create --keep-open --title botbus-orca-bridge --command \
 
 ```sh
 BOTBUS_PEER=jarvis BOTBUS_ENDPOINT=tcp://127.0.0.1:7777 BOTBUS_TOKEN_FILE=~/.botbus/jarvis.token \
-  node ~/workspace/botbus/botbus.ts orca-bridge --bot Jarvis
+  node ~/workspace/botbus/botbus.ts orca-bridge --bot Jarvis --orca-bin /home/lightman/.config/orca/cli/bin/orca
 ```
+
+本机不替 Jarvis 安装。mac-mini 上检查 forward 端口和桥接锁（不发信）：仓库 `scripts/mac-mini-health.sh`。
 
 ## 4. 验证
 

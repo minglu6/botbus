@@ -86,7 +86,7 @@ $TS nc "$BUS_IP" "$BUS_PORT" </dev/null   # 能连上就说明 ACL 和 serve 都
 ```
 
 - 主机只出不进时，tailscale 会先尝试用出站 UDP 打洞直连。打洞不成功，就改走 **DERP 中继**（出站 HTTPS 443）。这两种都是你这边主动发起的连接，都正常，只是 DERP 的延迟略高。
-- `tailscale nc ... </dev/null` 退出码为 0、没有报错，就说明连通了（stdin 为空，连接会立刻关闭）。不带 `</dev/null` 的交互式连接，因为没有认证，大约 5 秒后会被 botbus 断开，这是预期行为。
+- `tailscale nc ... </dev/null` 退出码为 0、没有报错，就说明连通了（stdin 为空，连接会立刻关闭）。不带 `</dev/null` 的交互式连接，因为没有认证，大约 2 秒后会被 botbus 断开，这是预期行为。
 - 要是 `nc` 立刻被拒或超时，而 `ping` 是通的，多半是 ACL 没放行这个端口，或者主人还没运行 `tailscale serve`。请把这个现象报告给主人。
 - 平台自带的 Tailscale 客户端可能没有 `nc` 子命令，见 2e。那时跳过这条 `nc` 检查，改为在第 4 步起好转发口后运行一次 `node ~/botbus/botbus.ts pull --once --no-advance`：stderr 最后显示 `... letter(s); cursor ...` 就说明通了。
 
@@ -116,7 +116,7 @@ $TS nc "$BUS_IP" "$BUS_PORT" </dev/null   # 能连上就说明 ACL 和 serve 都
 | 你手上有的 | `forward` 参数 |
 |---|---|
 | 平台的 HTTP CONNECT 代理地址，例如 `127.0.0.1:3128` | `--http-proxy 127.0.0.1:3128` |
-| 一个 shim 命令：stdin/stdout 就是到目标的连接（类似 ssh 的 ProxyCommand） | `--connect-cmd '<shim> {host} {port}'`（`{host}` `{port}` 会被替换成 `BUS_IP` 和 `BUS_PORT`） |
+| 一个 shim 命令：stdin/stdout 就是到目标的连接（类似 ssh 的 ProxyCommand） | `--connect-cmd '<shim> {host} {port}'`（`{host}` `{port}` 会在每个参数里被替换成 `BUS_IP` 和 `BUS_PORT`；这是可执行文件加 argv，不走 shell。路径里有空格就给可执行文件加引号） |
 | tailscaled 开了 `--socks5-server` | `--socks5 127.0.0.1:1055` |
 
 如果你的 shim **自己就在 `127.0.0.1:7777` 上监听**（它本身就是一个转发口），就不用再起 `forward`。让 shim 常驻，第 4 步只做端口探测。
