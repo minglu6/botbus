@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createConnection, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
-  BotBusKernel, advanceCursorFile, consumeLetters, formatOrcaDelivery, orcaCliDeliver, OrcaChatGoneError, peerSend,
-  readCursorFile, runOrcaBridge, startForwarder,
+  BotBusKernel, acquirePidLock, advanceCursorFile, assertOrcaBin, consumeLetters, formatOrcaDelivery, orcaCliDeliver,
+  OrcaChatGoneError, parseConnectCmd, peerSend, readCursorFile, runOrcaBridge, startForwarder,
   type Letter, type OrcaDelivery, type PeerConfig, type SendInput,
 } from "./botbus.ts";
 
@@ -268,6 +268,7 @@ test("orcaCliDeliver sends a handoff into the chat, reports a new chat only once
   // Mirrors orca's JSON: `send --json --full` returns the stored message (to_handle names the
   // chat's session); `bot chats --json` lists the bot's chats; errors are {"ok":false,"error":{...}}.
   writeFileSync(fake, `#!/bin/sh
+if [ "$1" = --help ]; then echo help; exit 0; fi
 printf '%s\\n' "$@" >> "${dir}/calls"
 echo -- >> "${dir}/calls"
 if [ "$1" = bot ]; then
@@ -318,7 +319,11 @@ esac
 
 test("orca-bridge CLI refuses to start without a sender terminal", posixOnly, async (t) => {
   const f = await fixture(t);
-  const out = await run(["orca-bridge", "--bot", "Blitzcrank", "--once"], {
+  const dir = mkdtempSync(join(tmpdir(), "bbn-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const fake = join(dir, "orca");
+  writeFileSync(fake, `#!/bin/sh\nif [ "$1" = --help ]; then echo help; exit 0; fi\nexit 0\n`, { mode: 0o700 });
+  const out = await run(["orca-bridge", "--bot", "Blitzcrank", "--once", "--orca-bin", fake], {
     BOTBUS_HOME: f.baseDir, BOTBUS_TOKEN_FILE: f.peersFile,
   });
   assert.equal(out.code, 1);
@@ -331,6 +336,7 @@ test("orca-bridge CLI delivers through --orca-bin as BOTBUS_PEER", posixOnly, as
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const fake = join(dir, "orca");
   writeFileSync(fake, `#!/bin/sh
+if [ "$1" = --help ]; then echo help; exit 0; fi
 printf '%s\\n' "$@" > "${dir}/args"
 cat > "${dir}/stdin"
 echo '{"ok":true,"result":{"message":{"id":"msg_1"}}}'
@@ -481,4 +487,105 @@ process.stdin.pipe(s); s.pipe(process.stdout); s.on("close", () => process.exit(
   t.after(() => fw.close());
   await roundTripThrough(fw.port, f);
   assert.deepEqual(JSON.parse(readFileSync(join(dir, "argv"), "utf8")), ["100.97.30.118", "7777"]);
+});
+
+test("connect-cmd is executable + argv, not a shell string", posixOnly, async (t) => {
+  const parsed = parseConnectCmd(`"/usr/bin/shim" {host} {port}`, "100.97.30.118", 7777);
+  assert.deepEqual(parsed, { bin: "/usr/bin/shim", args: ["100.97.30.118", "7777"] });
+  const f = await fixture(t);
+  const dir = mkdtempSync(join(tmpdir(), "bbcs-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const marker = join(dir, "pwned");
+  const relay = join(dir, "shim.mjs");
+  writeFileSync(relay, `import { createConnection } from "node:net";
+import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(join(dir, "argv"))}, JSON.stringify(process.argv.slice(2)));
+const s = createConnection(${f.port}, "127.0.0.1");
+process.stdin.pipe(s); s.pipe(process.stdout); s.on("close", () => process.exit(0));
+`);
+  const fw = await startForwarder({
+    listen: "127.0.0.1:0", target: "100.97.30.118:7777",
+    connectCmd: `"${process.execPath}" "${relay}" {host} {port}; echo pwned > "${marker}"`,
+  });
+  t.after(() => fw.close());
+  await roundTripThrough(fw.port, f);
+  assert.equal(existsSync(marker), false, "shell metacharacters must not run");
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, "argv"), "utf8")),
+    ["100.97.30.118", "7777;", "echo", "pwned", ">", marker]);
+});
+
+test("orca-bridge CLI exits if --orca-bin is missing or --help fails", posixOnly, async (t) => {
+  const f = await fixture(t);
+  const dir = mkdtempSync(join(tmpdir(), "bbh-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const missing = await run(
+    ["orca-bridge", "--bot", "Blitzcrank", "--once", "--orca-bin", join(dir, "no-such"), "--orca-from", "term"],
+    { BOTBUS_HOME: f.baseDir, BOTBUS_TOKEN_FILE: f.peersFile },
+  );
+  assert.equal(missing.code, 1);
+  assert.match(missing.stderr, /not executable/);
+  const bad = join(dir, "orca");
+  writeFileSync(bad, "#!/bin/sh\nexit 7\n", { mode: 0o700 });
+  const failed = await run(
+    ["orca-bridge", "--bot", "Blitzcrank", "--once", "--orca-bin", bad, "--orca-from", "term"],
+    { BOTBUS_HOME: f.baseDir, BOTBUS_TOKEN_FILE: f.peersFile },
+  );
+  assert.equal(failed.code, 1);
+  assert.match(failed.stderr, /--help failed/);
+  await assert.rejects(assertOrcaBin(bad), /--help failed/);
+});
+
+test("a second orca-bridge for the same peer is refused", async (t) => {
+  const f = await fixture(t);
+  await f.post("muse", { to: "orca", thread: "lock", body: "hold" });
+  let releaseDeliver: () => void = () => {};
+  const held = new Promise<void>((res) => { releaseDeliver = res; });
+  const first = runOrcaBridge({
+    config: f.config("orca"), once: true,
+    async deliver() { await held; return {}; },
+  });
+  const lockFile = join(f.baseDir, "cursors", "orca-orca-bridge.lock");
+  for (let i = 0; i < 50 && !existsSync(lockFile); i++) await new Promise((r) => setTimeout(r, 20));
+  assert.equal(existsSync(lockFile), true);
+  await assert.rejects(
+    runOrcaBridge({ config: f.config("orca"), once: true, async deliver() { return {}; } }),
+    /orca-bridge for peer orca/,
+  );
+  releaseDeliver();
+  await first;
+  writeFileSync(lockFile, "999999999\n", { mode: 0o600 });
+  await runOrcaBridge({ config: f.config("orca"), once: true, async deliver() { return {}; } });
+  writeFileSync(lockFile, "garbage\n", { mode: 0o600 });
+  await assert.rejects(
+    runOrcaBridge({ config: f.config("orca"), once: true, async deliver() { return {}; } }),
+    /does not hold a process ID/,
+  );
+  const other = acquirePidLock(join(f.baseDir, "cursors", "other.lock"), "test");
+  try {
+    await assert.rejects(Promise.resolve().then(() => acquirePidLock(other.path, "test")), /holds/);
+  } finally {
+    other.release();
+  }
+});
+
+test("serve refuses a world-readable data directory, peers.json, or token file", posixOnly, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "bbs-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const peers = join(dir, "peers.json");
+  writeFileSync(peers, JSON.stringify({ muse: randomBytes(32).toString("hex") }), { mode: 0o600 });
+  chmodSync(dir, 0o755);
+  const looseDir = await run(["serve", dir], {});
+  assert.equal(looseDir.code, 1);
+  assert.match(looseDir.stderr, /chmod 0700/);
+  chmodSync(dir, 0o700);
+  chmodSync(peers, 0o644);
+  const loosePeers = await run(["serve", dir], {});
+  assert.equal(loosePeers.code, 1);
+  assert.match(loosePeers.stderr, /Peer credential file .*chmod 600/);
+  chmodSync(peers, 0o600);
+  const token = join(dir, "muse.token");
+  writeFileSync(token, "x".repeat(64), { mode: 0o644 });
+  const looseToken = await run(["serve", dir], {});
+  assert.equal(looseToken.code, 1);
+  assert.match(looseToken.stderr, /Token file .*chmod 600/);
 });

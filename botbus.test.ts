@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { BotBusClient, BotBusKernel, keyedLetterId, type Letter, type SendInput } from "./botbus.ts";
+import {
+  AUTH_MAX_LINE_BYTES, BotBusClient, BotBusKernel, MAX_BODY_BYTES, MAX_CONNECTIONS, MAX_REFS, MAX_REF_BYTES,
+  MAX_THREAD_FILES, UNAUTH_MAX_LINE_BYTES, UNAUTH_TIMEOUT_MS, keyedLetterId, lastHelloPath,
+  type Letter, type SendInput,
+} from "./botbus.ts";
 
 function fixture(t: TestContext, maxThreadLetters?: number) {
   const baseDir = mkdtempSync(join(tmpdir(), "bb-"));
@@ -444,4 +448,171 @@ test("only one starter may clear a stale lock; a live listener on the socket is 
   await assert.rejects(lockKernel(f, []).start(), /still accepting connections/);
   assert.equal(lstatSync(sock).isSocket(), true);
   assert.equal(readFileSync(lock, "utf8"), `${pid}\n`, "keep the stale lock so startup can retry recovery");
+});
+
+test("accept refuses oversized bodies, refs, and a full thread-file table", async (t) => {
+  const f = fixture(t);
+  const bus = await f.start();
+  const tooBig = await bus.post("human", letter({ body: "a".repeat(MAX_BODY_BYTES + 1) }));
+  assert.equal(tooBig.status, "rejected");
+  assert.match((tooBig as { error: string }).error, new RegExp(`body exceeds ${MAX_BODY_BYTES}`));
+  const tooManyRefs = await bus.post("human", letter({ refs: Array.from({ length: MAX_REFS + 1 }, () => "r") }));
+  assert.equal(tooManyRefs.status, "rejected");
+  assert.match((tooManyRefs as { error: string }).error, new RegExp(`at most ${MAX_REFS} entries`));
+  const longRef = await bus.post("human", letter({ refs: ["r".repeat(MAX_REF_BYTES + 1)] }));
+  assert.equal(longRef.status, "rejected");
+  assert.match((longRef as { error: string }).error, new RegExp(`at most ${MAX_REF_BYTES} bytes`));
+  assert.equal((await bus.post("human", letter({ body: "ok", refs: Array.from({ length: MAX_REFS }, () => "r") }))).status, "stored");
+  await bus.close();
+
+  rmSync(join(f.baseDir, "threads"), { recursive: true, force: true });
+  const threads = join(f.baseDir, "threads");
+  mkdirSync(threads, { recursive: true });
+  for (let seq = 1; seq <= MAX_THREAD_FILES; seq++) {
+    writeFileSync(join(threads, `t${seq}.jsonl`),
+      `${JSON.stringify({ id: `m_${seq}`, ts: "", from: "human", to: "muse", thread: `t${seq}`, replyTo: null, body: "", seq })}\n`);
+  }
+  const full = await f.start();
+  const existing = await full.post("human", { to: "muse", thread: "t1", body: "still room in this thread" });
+  assert.equal(existing.status, "stored");
+  const fresh = await full.post("human", { to: "muse", thread: "new-thread", body: "no" });
+  assert.equal(fresh.status, "rejected");
+  assert.match((fresh as { error: string }).error, new RegExp(`${MAX_THREAD_FILES} thread files`));
+  await full.close();
+  writeFileSync(join(threads, `t${MAX_THREAD_FILES + 1}.jsonl`),
+    `${JSON.stringify({ id: "m_overflow", ts: "", from: "human", to: "muse", thread: `t${MAX_THREAD_FILES + 1}`,
+      replyTo: null, body: "", seq: MAX_THREAD_FILES + 1 })}\n`);
+  await assert.rejects(f.start(), new RegExp(`More than ${MAX_THREAD_FILES} thread files`));
+});
+
+function connected(socket: ReturnType<typeof createConnection>): Promise<void> {
+  return new Promise((res, rej) => {
+    if (socket.destroyed) return rej(new Error("socket already destroyed"));
+    if (socket.readyState === "open") return res();
+    socket.once("connect", () => res());
+    socket.once("error", rej);
+  });
+}
+
+test("unauthenticated line length and connection count are hard limits; first line is not enqueued", async (t) => {
+  const f = fixture(t);
+  const notes: string[] = [];
+  const bus = new BotBusKernel({ baseDir: f.baseDir, peerTokens: f.peerTokens, log: (m) => notes.push(m) });
+  await bus.start();
+
+  const oversized = createConnection(bus.endpoint);
+  t.after(() => oversized.destroy());
+  const closed = new Promise<void>((res) => oversized.once("close", () => res()));
+  oversized.on("error", () => {});
+  oversized.on("data", () => {});
+  await connected(oversized);
+  const posted = bus.post("human", letter({ thread: "live", body: "during-oversize" }));
+  oversized.write(`${"x".repeat(UNAUTH_MAX_LINE_BYTES + 1)}\n`);
+  await closed;
+  const storedLetter = await posted;
+  assert.equal(storedLetter.status, "stored", storedLetter.status === "rejected" ? storedLetter.error : "");
+  assert.match(notes.join("\n"), /unauthenticated connection: line exceeds/);
+
+  const sockets: ReturnType<typeof createConnection>[] = [];
+  let extra: ReturnType<typeof createConnection> | undefined;
+  try {
+    for (let i = 0; i < MAX_CONNECTIONS; i++) {
+      const s = createConnection(bus.endpoint);
+      s.on("error", () => {});
+      s.on("data", () => {});
+      sockets.push(s);
+      await connected(s);
+    }
+    extra = createConnection(bus.endpoint);
+    extra.on("error", () => {});
+    extra.on("data", () => {});
+    const extraClosed = new Promise<void>((res) => extra!.once("close", () => res()));
+    await extraClosed;
+    assert.match(notes.join("\n"), new RegExp(`already ${MAX_CONNECTIONS} open`));
+    const freed = new Promise<void>((res) => sockets[0]!.once("close", res));
+    sockets[0]!.destroy();
+    await freed;
+    const muse = await BotBusClient.connect("muse", bus.endpoint, { token: f.peerTokens.muse });
+    try {
+      assert.equal((await muse.send(letter({ to: "orca", thread: "after-full", body: "ok" }))).status, "stored");
+    } finally {
+      muse.close();
+    }
+  } finally {
+    extra?.destroy();
+    for (const s of sockets) s.destroy();
+    await bus.close();
+  }
+});
+
+test("authenticated lines over the limit are destroyed; a legal send still fits", async (t) => {
+  const f = fixture(t);
+  const bus = await f.start();
+  const muse = await f.connect(bus, "muse");
+  assert.equal((await muse.send(letter({ body: "x".repeat(3000) }))).status, "stored");
+  const raw = createConnection(bus.endpoint);
+  t.after(() => raw.destroy());
+  raw.on("error", () => {});
+  const ready = new Promise<void>((res) => {
+    raw.on("data", (chunk: Buffer) => {
+      if (chunk.toString().includes('"type":"ready"')) res();
+    });
+  });
+  const closed = new Promise<void>((res) => raw.once("close", () => res()));
+  await connected(raw);
+  raw.write(`${JSON.stringify({ type: "hello", peer: "orca", token: f.peerTokens.orca })}\n`);
+  await ready;
+  raw.write(`${"x".repeat(AUTH_MAX_LINE_BYTES + 1)}\n`);
+  await closed;
+});
+
+test("hello records last-hello without the token and does not hold enqueue across replay", async (t) => {
+  const f = fixture(t);
+  const bus = await f.start();
+  await stored(bus, "human", letter({ thread: "backlog", body: "1" }));
+  await stored(bus, "human", letter({ thread: "backlog", body: "2" }));
+  const connecting = f.connect(bus, "muse", null);
+  const concurrent = stored(bus, "human", letter({ thread: "live", body: "3" }));
+  const [muse, live] = await Promise.all([connecting, concurrent]);
+  assert.equal(live.body, "3");
+  const seen: string[] = [];
+  muse.onLetter((l) => seen.push(l.body));
+  if (!seen.includes("3")) seen.push((await next(muse, (l) => l.body === "3")).body);
+  assert.ok(seen.includes("1") && seen.includes("2") && seen.includes("3"));
+  const path = lastHelloPath(f.baseDir, "muse");
+  const recorded = JSON.parse(readFileSync(path, "utf8")) as { ts: string; after: string | null };
+  assert.equal(recorded.after, null);
+  assert.equal(typeof recorded.ts, "string");
+  assert.match(recorded.ts, /^\d{4}-\d{2}-\d{2}T/);
+  const text = readFileSync(path, "utf8");
+  for (const token of Object.values(f.peerTokens)) assert.equal(text.includes(token), false);
+  if (process.platform !== "win32") assert.equal(statSync(path).mode & 0o777, 0o600);
+  const sender = await f.connect(bus, "orca");
+  const sendOnly = JSON.parse(readFileSync(lastHelloPath(f.baseDir, "orca"), "utf8"));
+  assert.equal(sendOnly.after, null);
+  assert.equal(sender.replayed, 0);
+});
+
+test("serve refuses a data directory that is not chmod 0700", posixOnly, async (t) => {
+  const f = fixture(t);
+  chmodSync(f.baseDir, 0o755);
+  await assert.rejects(f.start(), /must be chmod 0700/);
+  chmodSync(f.baseDir, 0o700);
+  const bus = await f.start();
+  assert.equal((await bus.post("human", letter())).status, "stored");
+});
+
+test("unauthenticated sockets are dropped after UNAUTH_TIMEOUT_MS", { timeout: 10_000 }, async (t) => {
+  const f = fixture(t);
+  const bus = await f.start();
+  const raw = createConnection(bus.endpoint);
+  t.after(() => raw.destroy());
+  const closed = new Promise<void>((res) => raw.once("close", () => res()));
+  raw.on("error", () => {});
+  const started = Date.now();
+  await connected(raw);
+  await closed;
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed >= UNAUTH_TIMEOUT_MS - 200, `closed too fast (${elapsed}ms)`);
+  assert.ok(elapsed < UNAUTH_TIMEOUT_MS + 2000, `closed too slowly (${elapsed}ms)`);
 });

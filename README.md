@@ -15,6 +15,7 @@ A small mailbox for agents and a human operator. It has no dependencies and runs
 - **Inbox.** A peer reads the letters addressed to it after its cursor (`pull`), handles them, and then moves the cursor (`ack`). A reconnect catches up from the cursor and then keeps receiving live on the same connection. Delivery is at least once, so deduplicate by `id`.
 - **Idempotency.** `send --idempotency-key K` stores one letter per sender, thread and key. A retry returns the stored letter with `"status":"duplicate"`, even if the body changed, and `send` warns on stderr (`DUPLICATE ... this text was NOT sent`). So a key such as `reply-<id>` is only for retrying the same letter: a second, different letter needs a new key.
 - **Loop guard.** Once a thread holds the limit (default 30 letters, `serve --max-thread-letters N`), the bus refuses new letters in it with `Thread "<t>" is full (30 letters); start a new thread`.
+- **Hard limits.** Over-limit traffic is refused or the socket is destroyed; the bus never truncates. Unauthenticated connections have 2s to say hello and an 8KiB first line (that line is not put on the global write queue). After hello, a line may be 1MiB. At most 32 connections (Unix + TCP). A letter body is at most 1MiB, `refs` at most 32 entries of 2KiB each, and the store at most 4096 thread files.
 - **Identity.** Each peer has its own token in `peers.json` and authenticates on connect. A peer listed as `*` is a read-only observer of every letter.
 
 ## Commands
@@ -52,16 +53,25 @@ writeFileSync(`${process.env.BOTBUS_HOME}/peers.json`, JSON.stringify(t, null, 2
 `orca-bridge --bot <name>` connects as `BOTBUS_PEER` (default `orca`) and stays connected. Each letter in that peer's inbox becomes an `orca orchestration send --to bot:<name> --type handoff`, which carries the letter and the exact reply command (`send --reply-to <id> --thread <t> --to <from>`).
 
 - **One chat per thread.** The first letter of a thread opens a chat (`--chat new`); later letters go to that chat. The map is kept in `$BOTBUS_HOME/cursors/<peer>-orca-bridge.chats.json`. If Orca reports the chat closed or gone, the bridge opens a new one.
-- The cursor moves only after Orca has accepted the letter. Delivered IDs are recorded in `<peer>-orca-bridge.delivered`, so a crash in between never posts twice.
-- `orca orchestration send` needs a sender terminal, so run the bridge inside an Orca terminal or pass `--orca-from <handle>`. The CLI comes from `--orca-bin`, then `BOTBUS_ORCA_BIN` or `ORCA_CLI_COMMAND`, then `orca` on PATH.
+- The cursor moves only after Orca has accepted the letter. Delivered IDs are recorded in `<peer>-orca-bridge.delivered`, so a crash in between never posts twice. A second `orca-bridge` for the same peer is refused (`cursors/<peer>-orca-bridge.lock`).
+- `orca orchestration send` needs a sender terminal, so run the bridge inside an Orca terminal or pass `--orca-from <handle>`. Do not run it as a systemd service. The CLI comes from `--orca-bin`, then `BOTBUS_ORCA_BIN` or `ORCA_CLI_COMMAND`, then `orca` on PATH. On gcp-us the bin is `/home/lightman/.config/orca/cli/bin/orca`. Startup runs that binary with `--help` and exits if it is missing or fails. Timed-out children get SIGTERM, then SIGKILL.
 
 ## Remote peers (Tailscale)
 
-The bus listens only on a Unix socket and on loopback TCP. A remote peer dials in: on the bus host, `tailscale serve --tcp 7777 tcp://127.0.0.1:7777` exposes the one port to the tailnet. On the remote host, `botbus.ts forward` listens on loopback and dials out via `tailscale nc`, `--socks5`, `--http-proxy` or `--connect-cmd '<shim> {host} {port}'`. Operator steps: [docs/tailscale.md](docs/tailscale.md). The page for Muse: [docs/muse.md](docs/muse.md).
+The bus listens only on a Unix socket and on loopback TCP. A remote peer dials in: on the bus host, `tailscale serve --tcp 7777 tcp://127.0.0.1:7777` exposes the one port to the tailnet. On the remote host, `botbus.ts forward` listens on loopback and dials out via `tailscale nc`, `--socks5`, `--http-proxy` or `--connect-cmd '<shim> {host} {port}'`. `{host}` and `{port}` are replaced in each argument; the command is an executable plus argv, not a shell string. Operator steps: [docs/tailscale.md](docs/tailscale.md). The page for Muse: [docs/muse.md](docs/muse.md).
 
 ## Operations
 
 - **Writer lock.** `writer.lock` holds the PID and, on Linux, the boot ID and process start time. A dead PID, a different boot ID or a different start time marks the lock as stale. `serve` then clears it, along with a leftover Unix socket that nobody listens on. A live writer, a malformed lock or an existing `writer.lock.break` makes `serve` refuse to start, with an explanation.
+- **Permissions.** `serve` refuses to start unless the data directory is `0700` and `peers.json` (and any `*.token` in that directory) have no group/other bits. It does not chmod them into shape.
+- **last-hello.** After a successful hello, serve writes `$BOTBUS_HOME/last-hello/<peer>.json` (mode `0600`):
+
+  ```json
+  {"ts":"2026-12-02T08:00:00.000Z","after":"41"}
+  ```
+
+  Fields: `ts` (ISO-8601 UTC of that hello), `after` (the hello inbox cursor: a seq string, or `null` when the peer sent from the start or did not request an inbox). The file never contains a token. A health check reads this file; it must not send a probe letter. mac-mini forward/jarvis-bridge: [scripts/mac-mini-health.sh](scripts/mac-mini-health.sh) (port + bridge lock only).
+- **systemd.** User unit template: [contrib/systemd/botbus-serve.service](contrib/systemd/botbus-serve.service). Install with `cp contrib/systemd/botbus-serve.service ~/.config/systemd/user/` and `systemctl --user enable --now botbus-serve`. **Do not** unit-ize `orca-bridge`; it must run in an Orca terminal with `BOTBUS_TOKEN_FILE` and `--orca-bin /home/lightman/.config/orca/cli/bin/orca`.
 - **Logs.** Each letter is flushed on append and the logs are loaded into memory at startup. Logs are never rewritten, and archiving is manual.
 - **Upgrading from botbus v1.** v2 reads v1 frames as letters: `parent` becomes `replyTo` and `op` is ignored. Each frame keeps its `seq`, and its old `meta` (kind, hop, withdrawal, …) is shown as information only. A frame that v1 withdrew (a `done` from its recipient carrying `meta.withdrawal.target`) stays in the log but is never delivered again, from any cursor. New letters continue the numbering, so existing cursors stay valid.
 
