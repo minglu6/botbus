@@ -59,7 +59,8 @@ internet. To connect another client, use the [HTTP v1 contract](docs/http-v1.md)
 ## Extensions
 
 See the [extension design](docs/extensions.md) for the out-of-process peer model
-and the one-shot inbox probe. BotBus does not load or execute plugins.
+and the one-shot inbox probe. The design keeps message and member status built in,
+while BotBus does not load or execute external plugins.
 
 ## Orca bridge
 
