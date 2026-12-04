@@ -7,12 +7,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
-  AUTH_MAX_LINE_BYTES, BotBusClient, BotBusKernel, MAX_BODY_BYTES, MAX_CONNECTIONS, MAX_REFS, MAX_REF_BYTES,
+  AUTH_MAX_LINE_BYTES, BotBusClient, BotBusKernel, HEARTBEAT_TTL_MS, MAX_BODY_BYTES, MAX_CONNECTIONS, MAX_REFS, MAX_REF_BYTES,
   MAX_THREAD_FILES, UNAUTH_MAX_LINE_BYTES, UNAUTH_TIMEOUT_MS, keyedLetterId, lastHelloPath,
   type Letter, type SendInput,
 } from "./botbus.ts";
 
-function fixture(t: TestContext, maxThreadLetters?: number) {
+function fixture(t: TestContext, maxThreadLetters?: number, heartbeatTtlMs?: number) {
   const baseDir = mkdtempSync(join(tmpdir(), "bb-"));
   const peerTokens: Record<string, string> = {};
   for (const peer of ["human", "orca", "muse", "jarvis", "*"]) peerTokens[peer] = randomBytes(32).toString("hex");
@@ -24,7 +24,7 @@ function fixture(t: TestContext, maxThreadLetters?: number) {
   return {
     baseDir, peerTokens,
     async start() {
-      const bus = new BotBusKernel({ baseDir, peerTokens, maxThreadLetters });
+      const bus = new BotBusKernel({ baseDir, peerTokens, maxThreadLetters, heartbeatTtlMs });
       kernels.push(bus);
       await bus.start();
       return bus;
@@ -617,31 +617,34 @@ test("unauthenticated sockets are dropped after UNAUTH_TIMEOUT_MS", { timeout: 1
   assert.ok(elapsed < UNAUTH_TIMEOUT_MS + 2000, `closed too slowly (${elapsed}ms)`);
 });
 
-test("member directory exposes registry and activity only, including after restart", async (t) => {
-  const f = fixture(t);
+test("explicit heartbeat honors the configured timeout and ignores successful connection logs", async (t) => {
+  const ttl = HEARTBEAT_TTL_MS * 2;
+  const f = fixture(t, undefined, ttl);
+  let now = 1_000;
+  t.mock.method(performance, "now", () => now);
   let bus = await f.start();
-  const muse = await f.connect(bus, "muse");
+  const muse = await f.connect(bus, "muse", null);
   const human = await f.connect(bus, "human");
   const observer = await f.connect(bus, "*");
   await assert.rejects(observer.members(), /observer/);
-  const ts = JSON.parse(readFileSync(lastHelloPath(f.baseDir, "muse"), "utf8")).ts;
-  writeFileSync(lastHelloPath(f.baseDir, "jarvis"), '{"ts":"invalid","after":"9"}');
-  const members = await human.members();
-  assert.deepEqual(members.map(({ id }) => id), ["human", "jarvis", "muse", "orca"]);
-  assert.deepEqual(members.slice(1), [
-    { id: "jarvis", lastSeenAt: null },
-    { id: "muse", lastSeenAt: ts },
-    { id: "orca", lastSeenAt: null },
-  ]);
-  muse.close(); human.close(); observer.close();
+  await assert.rejects(observer.heartbeat(), /observer/);
+  const unseen = (id: string) => ({ id, state: "unknown", lastHeartbeatAt: null });
+  assert.ok(existsSync(lastHelloPath(f.baseDir, "muse")));
+  assert.deepEqual(await human.members(), ["human", "jarvis", "muse", "orca"].map(unseen));
+  const ts = await muse.heartbeat();
+  assert.equal(new Date(ts).toISOString(), ts);
+  assert.deepEqual((await human.members())[2], { id: "muse", state: "active", lastHeartbeatAt: ts });
+  now += ttl - 1;
+  assert.equal((await human.members())[2].state, "active");
+  now++;
+  assert.deepEqual((await human.members())[2], { id: "muse", state: "stale", lastHeartbeatAt: ts });
+  await muse.heartbeat();
+  assert.equal((await human.members())[2].state, "active");
   await bus.close();
   delete f.peerTokens.jarvis;
   bus = await f.start();
   const restarted = await f.connect(bus, "human");
-  assert.deepEqual((await restarted.members()).slice(1), [
-    { id: "muse", lastSeenAt: ts },
-    { id: "orca", lastSeenAt: null },
-  ]);
+  assert.deepEqual(await restarted.members(), ["human", "muse", "orca"].map(unseen));
 });
 
 test("message status is participant-only, resolves replies independently, and survives a torn ACK tail", async (t) => {
@@ -680,4 +683,34 @@ test("message status is participant-only, resolves replies independently, and su
   bus = await f.start();
   const again = await f.connect(bus, "human");
   assert.equal((await again.messageStatus(second.id))?.acknowledged, true);
+});
+
+test("optional progress comes from the recipient and the latest report survives restart", async (t) => {
+  const f = fixture(t);
+  let bus = await f.start();
+  const msg = await stored(bus, "human", letter({ to: "muse", thread: "long-work" }));
+  const from = await f.connect(bus, "human");
+  const to = await f.connect(bus, "muse");
+  const unrelated = await f.connect(bus, "orca");
+  const observer = await f.connect(bus, "*");
+  assert.equal((await from.messageStatus(msg.id))?.progress, undefined);
+  assert.equal(await from.reportProgress(msg.id, { note: "sender cannot report" }), null);
+  assert.equal(await unrelated.reportProgress(msg.id, { note: "unrelated peer" }), null);
+  assert.equal(await observer.reportProgress(msg.id, { note: "observer" }), null);
+  await assert.rejects(to.reportProgress(msg.id, { note: "  " }), /needs a note/);
+  await assert.rejects(to.reportProgress(msg.id, { note: "汉".repeat(350) }), /1024 bytes/);
+  const first = await to.reportProgress(msg.id, { note: "Started", percent: 0 });
+  assert.equal(first?.percent, 0);
+  const latest = await to.reportProgress(msg.id, { note: "  Still verifying  " });
+  assert.equal(latest?.note, "Still verifying");
+  assert.equal(latest?.percent, undefined);
+  assert.equal(await unrelated.messageStatus(msg.id), null);
+  assert.deepEqual(await from.messageStatus(msg.id), {
+    id: msg.id, stored: true, acknowledged: null, replied: false, progress: latest,
+  });
+  await bus.close();
+  bus = await f.start();
+  const restarted = await f.connect(bus, "human");
+  assert.deepEqual((await restarted.messageStatus(msg.id))?.progress, latest);
+  assert.equal((await restarted.messageStatus(msg.id))?.acknowledged, null);
 });

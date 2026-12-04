@@ -28,7 +28,6 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { readFile } from "node:fs/promises";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -89,6 +88,7 @@ export const MAX_THREAD_FILES = 4096;
 /** After a timed-out `orca` child is sent SIGTERM, wait this long then SIGKILL. */
 export const ORCA_SIGKILL_AFTER_MS = 2_000;
 export const LAST_HELLO_DIR = "last-hello";
+export const HEARTBEAT_TTL_MS = 90_000;
 
 export function lastHelloPath(baseDir: string, peer: string): string {
   if (!SAFE_ID_RE.test(peer) && peer !== "*") throw new Error(`Invalid peer id for last-hello: ${peer}`);
@@ -171,11 +171,37 @@ export function parseStoredLetter(line: string): Letter {
 // 2. Store: threads/<thread>.jsonl, appended and loaded into memory
 // =============================================================================
 
+export interface ProgressInput {
+  note: string;
+  percent?: number;
+}
+
+export interface MessageProgress extends ProgressInput {
+  updatedAt: string;
+}
+
+export function parseProgressInput(input: Record<string, unknown>): ProgressInput | null {
+  const note = typeof input.note === "string" ? input.note.trim() : "";
+  const percent = input.percent;
+  if (!note || Buffer.byteLength(note, "utf8") > 1024 ||
+      (percent !== undefined && (typeof percent !== "number" || !Number.isInteger(percent) || percent < 0 || percent > 100))) {
+    return null;
+  }
+  return { note, ...(percent === undefined ? {} : { percent }) };
+}
+
+function parseMessageProgress(value: unknown): MessageProgress | null {
+  if (!isRecord(value) || typeof value.updatedAt !== "string" || !Number.isFinite(Date.parse(value.updatedAt))) return null;
+  const input = parseProgressInput(value);
+  return input && { ...input, updatedAt: value.updatedAt };
+}
+
 export interface MessageStatus {
   id: string;
   stored: true;
   acknowledged: true | null;
   replied: boolean;
+  progress?: MessageProgress;
 }
 
 export class MailStore {
@@ -188,6 +214,7 @@ export class MailStore {
   private writeFailure?: Error;
   private readonly receiptPath: string;
   private readonly confirmed = new Set<string>();
+  private readonly progress = new Map<string, MessageProgress>();
   private receiptFailure?: Error;
 
   constructor(baseDir: string) {
@@ -238,30 +265,47 @@ export class MailStore {
       // A torn append is ignored, never taken as evidence of delivery.
       try {
         const entry: unknown = JSON.parse(line);
-        const letter = Array.isArray(entry) && typeof entry[0] === "string" ? this.byId.get(entry[0]) : undefined;
-        if (letter && line === this.receiptEntry(letter)) this.confirmed.add(letter.id);
+        if (!Array.isArray(entry) || typeof entry[0] !== "string") continue;
+        const letter = this.byId.get(entry[0]);
+        if (!letter || entry[1] !== letter.seq || entry[2] !== letter.ts) continue;
+        if (entry.length === 3) this.confirmed.add(letter.id);
+        else if (entry.length === 4) {
+          const progress = parseMessageProgress(entry[3]);
+          if (progress) this.progress.set(letter.id, progress);
+        }
       } catch { /* ignore an incomplete record */ }
     }
   }
 
-  private receiptEntry(letter: Letter): string {
-    return JSON.stringify([letter.id, letter.seq, letter.ts]);
+  private appendStatus(letter: Letter, progress?: MessageProgress): void {
+    if (this.receiptFailure) throw this.receiptFailure;
+    const entry = JSON.stringify([letter.id, letter.seq, letter.ts, ...(progress ? [progress] : [])]);
+    try {
+      // A leading newline separates a new append from a torn one after restart.
+      appendFileSync(this.receiptPath, "\n" + entry + "\n", { mode: 0o600, flush: true });
+    } catch (cause) {
+      this.receiptFailure = new Error("Status write failed; inspect the log and restart the bus", { cause });
+      throw this.receiptFailure;
+    }
   }
 
   public confirm(peer: string, seq: string): boolean {
     const letter = this.ordered[cursorNumber(seq) - 1];
     if (!letter || letter.to !== peer || peer === "*" || this.withdrawn.has(letter.id)) return false;
-    if (this.confirmed.has(letter.id)) return true;
-    if (this.receiptFailure) throw this.receiptFailure;
-    try {
-      // A leading newline separates a new append from a torn one after restart.
-      appendFileSync(this.receiptPath, "\n" + this.receiptEntry(letter) + "\n", { mode: 0o600, flush: true });
-    } catch (cause) {
-      this.receiptFailure = new Error("ACK write failed; inspect the log and restart the bus", { cause });
-      throw this.receiptFailure;
+    if (!this.confirmed.has(letter.id)) {
+      this.appendStatus(letter);
+      this.confirmed.add(letter.id);
     }
-    this.confirmed.add(letter.id);
     return true;
+  }
+
+  public reportProgress(peer: string, id: string, input: ProgressInput): MessageProgress | null {
+    const letter = this.byId.get(id);
+    if (!letter || letter.to !== peer || peer === "*" || this.withdrawn.has(id)) return null;
+    const progress = { ...input, updatedAt: new Date().toISOString() };
+    this.appendStatus(letter, progress);
+    this.progress.set(id, progress);
+    return { ...progress };
   }
 
   public messageStatus(peer: string, id: string): MessageStatus | null {
@@ -269,7 +313,9 @@ export class MailStore {
     if (!letter || peer === "*" || (letter.from !== peer && letter.to !== peer)) return null;
     const replied = this.readThread(letter.thread).some(reply =>
       reply.replyTo === id && reply.from === letter.to && reply.to === letter.from && !this.withdrawn.has(reply.id));
-    return { id, stored: true, acknowledged: this.confirmed.has(id) ? true : null, replied };
+    const progress = this.progress.get(id);
+    return { id, stored: true, acknowledged: this.confirmed.has(id) ? true : null, replied,
+      ...(progress ? { progress: { ...progress } } : {}) };
   }
 
   private index(letter: Letter): void {
@@ -351,6 +397,7 @@ export interface BusServerOptions {
   peerTokens: Readonly<Record<string, string>>;
   /** A thread takes at most this many letters (default 30); then new letters are refused. */
   maxThreadLetters?: number;
+  heartbeatTtlMs?: number;
   /** Operator notices, such as clearing a stale lock (default: stderr). */
   log?: (message: string) => void;
 }
@@ -444,10 +491,12 @@ export class BotBusKernel {
   /** Every endpoint this kernel listens on; `endpoint` is the first. */
   public readonly endpoints: string[];
   public readonly maxThreadLetters: number;
+  private readonly heartbeatTtlMs: number;
   private readonly baseDir: string;
   private readonly lockPath: string;
   private readonly log: (message: string) => void;
   private readonly tokenHashes = new Map<string, Buffer>();
+  private readonly heartbeats = new Map<string, { at: string; monotonic: number }>();
   /** Equal-length stand-in so unknown-peer hellos still do a timing-safe compare. */
   private readonly dummyTokenHash = randomBytes(32);
   private readonly listeners = new Map<string, Set<LivePeer>>();
@@ -468,6 +517,10 @@ export class BotBusKernel {
     if (new Set(this.endpoints).size !== this.endpoints.length) throw new Error("Duplicate bus endpoint");
     for (const endpoint of this.endpoints) if (endpoint.startsWith("tcp://")) tcpAddress(endpoint);
     this.maxThreadLetters = opts.maxThreadLetters ?? DEFAULT_MAX_THREAD_LETTERS;
+    this.heartbeatTtlMs = opts.heartbeatTtlMs ?? HEARTBEAT_TTL_MS;
+    if (!Number.isSafeInteger(this.heartbeatTtlMs) || this.heartbeatTtlMs < 1) {
+      throw new Error("BOTBUS_HEARTBEAT_TTL_MS must be a positive integer");
+    }
     if (!Number.isSafeInteger(this.maxThreadLetters) || this.maxThreadLetters < 1) {
       throw new Error("The thread limit must be a positive integer");
     }
@@ -748,8 +801,18 @@ export class BotBusKernel {
       }
       if (message.type === "members") {
         if (peer === "*") throw new Error("The observer cannot query the member directory");
-        const members = await this.memberDirectory();
+        const members = this.memberDirectory();
         ctx.write({ type: "members", req: message.req, members });
+        return;
+      }
+      if (message.type === "heartbeat") {
+        if (peer === "*") throw new Error("The observer cannot send a heartbeat");
+        if (Object.keys(message).some(key => key !== "type" && key !== "req")) {
+          throw new Error("A heartbeat has no payload");
+        }
+        const at = new Date().toISOString();
+        this.heartbeats.set(peer, { at, monotonic: performance.now() });
+        ctx.write({ type: "heartbeat", req: message.req, lastHeartbeatAt: at });
         return;
       }
       await this.enqueue(() => {
@@ -757,6 +820,13 @@ export class BotBusKernel {
         if (message!.type === "status") {
           if (typeof message!.id !== "string" || !SAFE_ID_RE.test(message!.id)) throw new Error("Invalid letter ID");
           ctx.write({ type: "status", req: message!.req, status: this.store.messageStatus(peer, message!.id) });
+          return;
+        }
+        if (message!.type === "progress") {
+          if (typeof message!.id !== "string" || !SAFE_ID_RE.test(message!.id)) throw new Error("Invalid letter ID");
+          const input = parseProgressInput(message!);
+          if (!input) throw new Error("Progress needs a note up to 1024 bytes and an optional integer percent from 0 to 100");
+          ctx.write({ type: "progress", req: message!.req, progress: this.store.reportProgress(peer, message!.id, input) });
           return;
         }
         if (message!.type === "confirm") {
@@ -809,21 +879,16 @@ export class BotBusKernel {
     }
   }
 
-  private async memberDirectory(): Promise<MemberStatus[]> {
-    const members: MemberStatus[] = [];
-    for (const id of [...this.tokenHashes.keys()].sort()) {
-      if (id === "*") continue;
-      let lastSeenAt: string | null = null;
-      try {
-        const record: unknown = JSON.parse(await readFile(lastHelloPath(this.baseDir, id), "utf8"));
-        if (isRecord(record) && typeof record.ts === "string" &&
-            new Date(record.ts).toISOString() === record.ts) lastSeenAt = record.ts;
-      } catch {
-        // Unavailable or malformed activity is unknown; membership comes only from the registry.
-      }
-      members.push({ id, lastSeenAt });
-    }
-    return members;
+  private memberDirectory(): MemberStatus[] {
+    const now = performance.now();
+    return [...this.tokenHashes.keys()].filter(id => id !== "*").sort().map(id => {
+      const beat = this.heartbeats.get(id);
+      return {
+        id,
+        lastHeartbeatAt: beat?.at ?? null,
+        state: !beat ? "unknown" : now - beat.monotonic < this.heartbeatTtlMs ? "active" : "stale",
+      };
+    });
   }
 
   private recordLastHello(peer: string, after: string | null): void {
@@ -945,7 +1010,8 @@ export class BotBusKernel {
 
 export interface MemberStatus {
   id: string;
-  lastSeenAt: string | null;
+  lastHeartbeatAt: string | null;
+  state: "unknown" | "active" | "stale";
 }
 
 export interface BusClientOptions {
@@ -1066,7 +1132,19 @@ export class BotBusClient {
         (response.status.acknowledged !== null && response.status.acknowledged !== true) ||
         typeof response.status.replied !== "boolean") throw new Error("Invalid status response");
     const { stored, acknowledged, replied } = response.status;
-    return { id, stored, acknowledged, replied };
+    const progress = parseMessageProgress(response.status.progress);
+    if (response.status.progress !== undefined && !progress) throw new Error("Invalid progress response");
+    return { id, stored, acknowledged, replied, ...(progress ? { progress } : {}) };
+  }
+
+  public async reportProgress(id: string, input: ProgressInput, timeoutMs = 5_000): Promise<MessageProgress | null> {
+    const req = "r" + ++this.nextReq;
+    const response = await this.request(req, { type: "progress", req, id, ...input }, timeoutMs);
+    if (response.type !== "progress") throw new Error(String(response.error ?? "Bus refused the progress report"));
+    if (response.progress === null) return null;
+    const progress = parseMessageProgress(response.progress);
+    if (!progress) throw new Error("Invalid progress response");
+    return progress;
   }
 
   public async confirm(seq: string, timeoutMs = 5_000): Promise<boolean> {
@@ -1078,18 +1156,28 @@ export class BotBusClient {
     return response.acknowledged;
   }
 
+  public async heartbeat(timeoutMs = 5_000): Promise<string> {
+    const req = "r" + ++this.nextReq;
+    const response = await this.request(req, { type: "heartbeat", req }, timeoutMs);
+    if (response.type !== "heartbeat" || typeof response.lastHeartbeatAt !== "string") {
+      throw new Error(String(response.error ?? "Bus refused the heartbeat"));
+    }
+    return response.lastHeartbeatAt;
+  }
+
   public async members(timeoutMs = 5_000): Promise<MemberStatus[]> {
-    const req = `r${++this.nextReq}`;
+    const req = "r" + ++this.nextReq;
     const response = await this.request(req, { type: "members", req }, timeoutMs);
     if (response.type !== "members" || !Array.isArray(response.members)) {
       throw new Error(String(response.error ?? "Bus refused the member directory"));
     }
     return response.members.map((member: unknown) => {
       if (!isRecord(member) || typeof member.id !== "string" || !SAFE_ID_RE.test(member.id) ||
-          (member.lastSeenAt !== null && typeof member.lastSeenAt !== "string")) {
-        throw new Error("Invalid member directory response");
+          (member.state !== "unknown" && member.state !== "active" && member.state !== "stale") ||
+          (member.state === "unknown" ? member.lastHeartbeatAt !== null : typeof member.lastHeartbeatAt !== "string")) {
+        throw new Error("Invalid member heartbeat response");
       }
-      return { id: member.id, lastSeenAt: member.lastSeenAt } as MemberStatus;
+      return { id: member.id, lastHeartbeatAt: member.lastHeartbeatAt, state: member.state } as MemberStatus;
     });
   }
 
@@ -1996,11 +2084,30 @@ async function cliMessageStatus(args: string[], confirm: boolean): Promise<void>
   } finally { client.close(); }
 }
 
-async function cliMembers(args: string[]): Promise<void> {
+async function cliProgress(args: string[]): Promise<void> {
+  const { values, positionals } = parseCli(args, {
+    ...PEER_OPTIONS, note: { type: "string" }, percent: { type: "string" },
+  }, true);
+  const input = parseProgressInput({ note: values.note,
+    percent: values.percent === undefined ? undefined : /^[0-9]{1,3}$/.test(values.percent) ? Number(values.percent) : NaN });
+  if (positionals.length !== 1 || !input) throw new Error("progress needs a letter ID and --note; --percent can be 0 to 100");
+  const { peer, endpoint, token } = resolvePeerConfig(values);
+  const client = await BotBusClient.connect(peer, endpoint, { token });
+  try {
+    const progress = await client.reportProgress(positionals[0], input);
+    if (!progress) throw new Error("Letter not found");
+    await writeStdout(JSON.stringify({ progress }) + "\n");
+  } finally { client.close(); }
+}
+
+async function cliMembers(args: string[], heartbeat = false): Promise<void> {
   const { values } = parseCli(args, PEER_OPTIONS);
   const { peer, endpoint, token } = resolvePeerConfig(values);
   const client = await BotBusClient.connect(peer, endpoint, { token });
-  try { await writeStdout(`${JSON.stringify({ members: await client.members() })}\n`); }
+  try {
+    const result = heartbeat ? { lastHeartbeatAt: await client.heartbeat() } : { members: await client.members() };
+    await writeStdout(JSON.stringify(result) + "\n");
+  }
   finally { client.close(); }
 }
 
@@ -2117,7 +2224,9 @@ const USAGE = `Usage: node botbus.ts <command>
   pull [--once] [--no-advance] [--cursor-file PATH]
   ack <seq> [--cursor-file PATH]
   members
+  heartbeat                 # send one authenticated heartbeat for this peer
   status <letter-id>
+  progress <letter-id> --note TEXT [--percent N]
   confirm <seq>             # record receipt on the bus; does not advance local CLI cursor
   orca-bridge --bot <name> [--orca-bin PATH] [--orca-from HANDLE] [--once]
   forward --listen 127.0.0.1:PORT --to <tailnet-ip>:PORT [--socks5 HOST:PORT | --http-proxy HOST:PORT |
@@ -2147,7 +2256,9 @@ async function cliServe(args: string[]): Promise<void> {
   const limit = values["max-thread-letters"];
   if (limit !== undefined && !/^[1-9][0-9]{0,8}$/.test(limit)) throw new Error("--max-thread-letters must be a positive integer");
   const extraEndpoints = (values.tcp ?? []).map((address) => `tcp://${address.replace(/^tcp:\/\//, "")}`);
-  const bus = new BotBusKernel({ baseDir, peerTokens, extraEndpoints, maxThreadLetters: limit ? Number(limit) : undefined });
+  const ttl = process.env.BOTBUS_HEARTBEAT_TTL_MS;
+  const bus = new BotBusKernel({ baseDir, peerTokens, extraEndpoints, maxThreadLetters: limit ? Number(limit) : undefined,
+    heartbeatTtlMs: ttl === undefined ? undefined : Number(ttl) });
   await bus.start();
   console.log(`botbus listening on ${bus.endpoints.join(", ")} (letters: ${join(baseDir, "threads")}; ` +
     `latest seq ${bus.store.latest}; at most ${bus.maxThreadLetters} letters per thread)`);
@@ -2167,7 +2278,9 @@ async function main(): Promise<void> {
     case "pull": process.exitCode = await cliPull(rest); return;
     case "ack": process.exitCode = await cliAck(rest); return;
     case "members": return cliMembers(rest);
+    case "heartbeat": return cliMembers(rest, true);
     case "status": return cliMessageStatus(rest, false);
+    case "progress": return cliProgress(rest);
     case "confirm": return cliMessageStatus(rest, true);
     case "orca-bridge": process.exitCode = await cliOrcaBridge(rest); return;
     case "forward": process.exitCode = await cliForward(rest); return;

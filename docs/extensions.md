@@ -95,24 +95,50 @@ handling a letter, then update their local cursor with the existing `ack` comman
 confirmation itself never moves the local checkpoint. Legacy cursors and last-hello records
 do not backfill confirmations. The absence of a durable confirmation is always **unknown**.
 
+#### Optional processing progress
+
+A worker that expects a task to take a while may attach progress to the original letter.
+Only its recipient can report; sender and recipient can read the latest note, optional percent,
+and report time. The status journal retains progress across daemon restarts. The worker owns
+the schedule: report promptly, then about every five minutes with an honest update while still
+running. Do not invent percentage estimates or report for ordinary letters. Stop before
+sending the final outcome, including failure. The [worker helper](../examples/extensions/progress-reporter.mjs)
+is optional and does not run in the bus. Without a report, progress is absent; ACK and reply
+semantics do not change.
+
 ### Member status
 
-Use `node botbus.ts members` or `GET /v1/members`.
+Use `node botbus.ts members` or `GET /v1/members`. The directory reads peer IDs from the existing
+registry and, for HTTP, intersects them with the caller's outbound allowlist. Membership and
+liveness are separate: a registered peer starts as `unknown`, becomes `active` after an explicit
+heartbeat, and becomes `stale` after the configured TTL without a refresh (90 seconds by default). Presence records are in memory
+only and become unknown after a daemon restart. No credentials, endpoints, or cursor values
+are shared.
 
-Read member IDs from the existing authenticated bus registry and reuse the daemon's
-last-successful-hello record for optional `lastSeenAt`. Do not create a second roster, add a
-heartbeat or expose tokens, endpoints, cursor values, or the wildcard observer identity.
-The HTTP view is intersected with the caller's existing outbound allowlist.
+The role's worker should report at the configured interval (30 seconds by default) with `node botbus.ts heartbeat`, the
+native client's `heartbeat()` method, or `POST /v1/heartbeat` with no body. It reports only as
+its authenticated identity. Start or stop reporting with the actual worker; do not use a
+standalone gateway check to keep an otherwise stopped role looking healthy. The old
+last-hello files remain for operator diagnostics and are not used as heartbeats.
 
-**Registered** means the identity exists. **Last seen** means a successful authenticated
-connection on behalf of that identity, possibly from its gateway. No recorded timestamp
-means unknown, and this field does not claim live or human presence. Removing a peer
-removes it from the directory, even if a last-seen record remains.
+## Timing configuration
+
+| Parameter | Where | Default |
+| --- | --- | --- |
+| `BOTBUS_PROGRESS_INTERVAL_MS` | Receiving worker's optional progress reporter | `300000` (5 min) |
+| `BOTBUS_HEARTBEAT_INTERVAL_MS` | Running worker's [heartbeat reporter](../examples/extensions/heartbeat-reporter.mjs) | `30000` (30 s) |
+| `BOTBUS_HEARTBEAT_TTL_MS` | Bus daemon, not the gateway | `90000` (90 s) |
+
+All values are positive integer milliseconds. Each worker helper accepts an explicit
+`intervalMs` option that overrides its environment variable. Keep the daemon's heartbeat
+TTL comfortably above the slowest worker interval (about three times is a useful default).
+The commands and HTTP routes are single reports; nothing is scheduled unless a worker chooses
+to start its reporter.
 
 ## Rollout and acceptance
 
-1. Member status uses no new persistent state. Tests cover filtering, removed or unknown peers,
-   and members that have never connected.
+1. Member status uses no new persistent state. Tests cover auth, isolation, expiry, renewal,
+   and unknown state after a restart.
 2. Message status tests verify stored → explicit ACK, retrieval and reply without ACK, repeat
    ACKs, write-failure recovery, restart persistence, legacy unknown status, and denied lookups.
 3. Keep application features such as notifications, forwarding and scheduled jobs out of the
