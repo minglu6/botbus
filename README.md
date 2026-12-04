@@ -48,6 +48,13 @@ const t = Object.fromEntries(["human", "orca", "muse", "jarvis"].map(id => [id, 
 writeFileSync(`${process.env.BOTBUS_HOME}/peers.json`, JSON.stringify(t, null, 2) + "\n", { flag: "wx", mode: 0o600 });'
 ```
 
+## HTTP gateway
+
+The optional [HTTP gateway](docs/http-gateway.md) exposes a single peer’s inbox, acknowledgments
+and allowlisted sending to HTTPS clients via a separate reverse proxy or tunnel. It uses the same
+BotBus daemon and peer registry; it does not implement another mailbox or open the raw bus to the
+internet.
+
 ## Orca bridge
 
 `orca-bridge --bot <name>` connects as `BOTBUS_PEER` (default `orca`) and stays connected. Each letter in that peer's inbox becomes an `orca orchestration send --to bot:<name> --type handoff`, which carries the letter and the exact reply command (`send --reply-to <id> --thread <t> --to <from>`).
