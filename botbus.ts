@@ -857,6 +857,8 @@ export interface BusClientOptions {
   token: string;
   /** Read the inbox after this seq (`null`: from the start), then live. Omit to only send. */
   after?: string | null;
+  /** Subscribe before hello so a caller can consume replay without buffering it in this client. */
+  onLetter?: (letter: Letter) => void;
   timeoutMs?: number;
 }
 
@@ -906,6 +908,7 @@ export class BotBusClient {
     const socket = endpoint.startsWith("tcp://") ? createConnection(tcpAddress(endpoint)) : createConnection(endpoint);
     // Attach before dialing completes so no line can arrive before the parser is ready.
     const client = new BotBusClient(peer, socket);
+    if (options.onLetter) client.onLetter(options.onLetter);
     try {
       const hello: Record<string, unknown> = { type: "hello", peer, token };
       if (options.after !== undefined) hello.after = options.after;

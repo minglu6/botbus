@@ -1,0 +1,256 @@
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import {
+  acquirePidLock, advanceCursorFile, assertPrivateDir, assertSecretFile, BotBusClient,
+  readCursorFile, resolvePeerConfig, type Letter, type PeerConfig, type SendInput,
+} from "./botbus.ts";
+
+const SEND_FIELDS = new Set(["to", "thread", "body", "key", "replyTo"]);
+const SAFE_ID = /^[a-zA-Z0-9_.-]{1,128}$/;
+const TOKEN = /^[A-Za-z0-9_-]{32,256}$/;
+const CURSOR = /^(0|[1-9][0-9]{0,15})$/;
+const PAGE_SIZE = 10;
+const MAX_REQUEST = 128 * 1024;
+const BUS_TIMEOUT = 5_000;
+
+function digest(value: string): Buffer {
+  return createHash("sha256").update(value).digest();
+}
+
+class RequestError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function object(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function reply(res: ServerResponse, status: number, value: object): void {
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
+  });
+  res.end(JSON.stringify(value));
+}
+
+async function jsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  if (req.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json") {
+    throw new RequestError(415, "Expected application/json");
+  }
+  if (Number(req.headers["content-length"]) > MAX_REQUEST) {
+    throw new RequestError(413, "Request is too large");
+  }
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    size += chunk.length;
+    if (size > MAX_REQUEST) throw new RequestError(413, "Request is too large");
+    chunks.push(chunk);
+  }
+  let value: unknown;
+  try { value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks))); }
+  catch { throw new RequestError(400, "Invalid JSON"); }
+  if (!object(value)) throw new RequestError(400, "Expected a JSON object");
+  return value;
+}
+
+function sendInput(v: Record<string, unknown>, recipients: ReadonlySet<string>): SendInput {
+  if (Object.keys(v).some((key) => !SEND_FIELDS.has(key))) {
+    throw new RequestError(400, "Unexpected field");
+  }
+  const { to, thread, body, key, replyTo = null } = v;
+  if (typeof to !== "string" || !recipients.has(to)) {
+    throw new RequestError(403, "Recipient is not allowed");
+  }
+  if (typeof thread !== "string" || !SAFE_ID.test(thread) ||
+      typeof body !== "string" || !body.trim() ||
+      typeof key !== "string" || !SAFE_ID.test(key) ||
+      (replyTo !== null && (typeof replyTo !== "string" || !SAFE_ID.test(replyTo)))) {
+    throw new RequestError(400, "Invalid thread, body, key or replyTo");
+  }
+  return { to, thread, body, key, replyTo };
+}
+
+function signedReceipt(secret: string, peer: string, before: string | null, seq: string): string {
+  const data = `${before ?? "0"}.${seq}`;
+  const signature = createHmac("sha256", secret).update(`botbus-http-ack-v1:${peer}:${data}`).digest("base64url");
+  return `${data}.${signature}`;
+}
+
+function readReceipt(secret: string, peer: string, receipt: unknown): { before: string; seq: string } {
+  if (typeof receipt !== "string" || receipt.length > 80) throw new RequestError(400, "Invalid receipt");
+  const [before, seq, signature, extra] = receipt.split(".");
+  if (!before || !seq || !signature || extra !== undefined ||
+      !CURSOR.test(before) || !CURSOR.test(seq) || !/^[A-Za-z0-9_-]{43}$/.test(signature) ||
+      !Number.isSafeInteger(Number(before)) || !Number.isSafeInteger(Number(seq)) ||
+      Number(seq) <= Number(before) ||
+      !timingSafeEqual(Buffer.from(receipt), Buffer.from(signedReceipt(secret, peer, before, seq)))) {
+    throw new RequestError(400, "Invalid receipt");
+  }
+  return { before, seq };
+}
+
+export async function startHttpGateway(config: PeerConfig, httpToken: string,
+  allowedRecipients: readonly string[], port = 8787) {
+  if (!SAFE_ID.test(config.peer) || !TOKEN.test(httpToken) || !TOKEN.test(config.token) || httpToken === config.token) {
+    throw new Error("Use a non-observer BotBus peer and distinct, strong gateway and BotBus tokens");
+  }
+  if (!allowedRecipients.length || allowedRecipients.some((peer) => !SAFE_ID.test(peer))) {
+    throw new Error("Set a nonempty allowlist of BotBus recipients");
+  }
+  const recipients = new Set(allowedRecipients);
+  assertPrivateDir(config.home, "BotBus home");
+  const cursor = join(config.home, `${config.peer}-http.cursor`);
+  const lock = acquirePidLock(join(config.home, `${config.peer}-http.lock`), "BotBus HTTP gateway");
+  const httpDigest = digest(httpToken);
+  let inFlight = 0;
+
+  async function connect(after?: string | null, onLetter?: (letter: Letter) => void) {
+    return BotBusClient.connect(config.peer, config.endpoint, { token: config.token, timeoutMs: BUS_TIMEOUT, after, onLetter });
+  }
+
+  async function inbox() {
+    const after = readCursorFile(cursor);
+    const letters: Letter[] = [];
+    const bus = await connect(after, (letter) => {
+      if (letters.length < PAGE_SIZE) letters.push(letter);
+    });
+    try {
+      // Only replayed letters form a page. Never checkpoint live arrivals after the snapshot.
+      let preceding = after;
+      const page = letters.slice(0, bus.replayed).map((letter) => {
+        const seq = String(letter.seq);
+        const receipt = signedReceipt(config.token, config.peer, preceding, seq);
+        preceding = seq;
+        return {
+          id: letter.id, ts: letter.ts, from: letter.from, to: letter.to, thread: letter.thread,
+          replyTo: letter.replyTo, body: letter.body, seq: letter.seq, receipt,
+        };
+      });
+      return { letters: page, hasMore: bus.replayed > page.length };
+    } finally { bus.close(); }
+  }
+
+  async function handle(req: IncomingMessage, res: ServerResponse) {
+    const auth = req.headers.authorization ?? "";
+    if (!auth.startsWith("Bearer ") || !timingSafeEqual(httpDigest, digest(auth.slice(7)))) {
+      req.resume();
+      return reply(res, 401, { error: "Unauthorized" });
+    }
+    if (inFlight >= 4) {
+      req.resume();
+      return reply(res, 503, { error: "Gateway busy" });
+    }
+    inFlight++;
+    try {
+      if (req.method === "GET" && req.url === "/v1/inbox") return reply(res, 200, await inbox());
+      if (req.method === "POST" && req.url === "/v1/ack") {
+        const v = await jsonBody(req);
+        if (Object.keys(v).length !== 1) throw new RequestError(400, "Expected only a receipt");
+        const { before, seq } = readReceipt(config.token, config.peer, v.receipt);
+        const current = readCursorFile(cursor) ?? "0";
+        if (Number(current) >= Number(seq)) return reply(res, 200, { cursor: current });
+        // This check and the atomic write are synchronous; concurrent ACKs cannot skip letters.
+        if (current !== before) throw new RequestError(409, "Acknowledge earlier letters first");
+        advanceCursorFile(cursor, seq);
+        return reply(res, 200, { cursor: seq });
+      }
+      if (req.method === "POST" && req.url === "/v1/send") {
+        const input = sendInput(await jsonBody(req), recipients);
+        const bus = await connect();
+        try {
+          const result = await bus.send(input, BUS_TIMEOUT);
+          if (result.status === "rejected") {
+            throw new RequestError(422, "BotBus refused the letter (check recipient, thread and replyTo)");
+          }
+          const { letter } = result;
+          if (result.status === "duplicate" &&
+              (letter.to !== input.to || letter.body !== input.body || letter.replyTo !== input.replyTo)) {
+            throw new RequestError(409, "That key was already used for different content");
+          }
+          return reply(res, result.status === "stored" ? 201 : 200, {
+            status: result.status, id: letter.id, seq: letter.seq, thread: letter.thread, to: letter.to,
+          });
+        } finally { bus.close(); }
+      }
+      req.resume();
+      return reply(res, 404, { error: "Not found" });
+    } catch (error) {
+      // Don't send or log credentials, request bodies, file paths or errors from internal services.
+      if (!res.headersSent && !res.destroyed) {
+        if (error instanceof RequestError && error.status === 413) res.setHeader("connection", "close");
+        reply(res, error instanceof RequestError ? error.status : 503,
+          { error: error instanceof RequestError ? error.message : "BotBus or gateway state unavailable" });
+      }
+    } finally { inFlight--; }
+  }
+
+  const server = createServer({
+    maxHeaderSize: 8 * 1024, requestTimeout: 10_000, headersTimeout: 5_000,
+    keepAliveTimeout: 2_000, connectionsCheckingInterval: 1000,
+  }, (req, res) => { void handle(req, res); });
+  server.maxConnections = 32;
+  server.maxRequestsPerSocket = 50;
+  try {
+    // Fail at startup rather than expose a gateway that cannot authenticate as its peer.
+    const probe = await connect();
+    probe.close();
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(port, "127.0.0.1", () => { server.off("error", reject); resolve(); });
+    });
+  } catch (error) {
+    lock.release();
+    throw error;
+  }
+  const address = server.address();
+  let closing: Promise<void> | undefined;
+  return {
+    port: typeof address === "object" && address ? address.port : port,
+    close() {
+      closing ??= new Promise<void>((resolve, reject) => {
+        server.close((error) => {
+          try {
+            lock.release();
+            if (error) reject(error); else resolve();
+          } catch (releaseError) { reject(releaseError); }
+        });
+      });
+      return closing;
+    },
+  };
+}
+
+async function main() {
+  const httpTokenFile = process.env.BOTBUS_HTTP_TOKEN_FILE;
+  const busTokenFile = process.env.BOTBUS_TOKEN_FILE;
+  if (!httpTokenFile || !busTokenFile) throw new Error("Set BOTBUS_HTTP_TOKEN_FILE and BOTBUS_TOKEN_FILE");
+  assertSecretFile(httpTokenFile, "Gateway token file");
+  assertSecretFile(busTokenFile, "BotBus token file");
+  const config = resolvePeerConfig({ "token-file": busTokenFile });
+  const port = Number(process.env.BOTBUS_HTTP_PORT ?? "8787");
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid BOTBUS_HTTP_PORT");
+  const recipients = (process.env.BOTBUS_HTTP_RECIPIENTS ?? "").split(",").map((peer) => peer.trim()).filter(Boolean);
+  const gateway = await startHttpGateway(config, readFileSync(httpTokenFile, "utf8").trim(), recipients, port);
+  console.log(`BotBus HTTP gateway listening on 127.0.0.1:${gateway.port}`);
+  const stop = () => {
+    void gateway.close().catch(() => { console.error("BotBus HTTP gateway shutdown failed"); process.exitCode = 1; });
+  };
+  process.once("SIGTERM", stop);
+  process.once("SIGINT", stop);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch(() => {
+    console.error("BotBus HTTP gateway failed to start; verify the listener, peer registration, and private token files");
+    process.exitCode = 1;
+  });
+}
