@@ -589,3 +589,34 @@ test("serve refuses a world-readable data directory, peers.json, or token file",
   assert.equal(looseToken.code, 1);
   assert.match(looseToken.stderr, /Token file .*chmod 600/);
 });
+
+test("CLI members reports the authenticated registry without exposing credentials", posixOnly, async (t) => {
+  const f = await fixture(t);
+  const out = await run(["members"], {
+    BOTBUS_PEER: "muse", BOTBUS_ENDPOINT: f.tcp, BOTBUS_TOKEN_FILE: f.tokenFile,
+  });
+  assert.equal(out.code, 0, out.stderr);
+  const seen = JSON.parse(out.stdout).members;
+  assert.deepEqual(seen, [
+    { id: "human", lastSeenAt: null }, { id: "jarvis", lastSeenAt: null },
+    { id: "muse", lastSeenAt: seen[2].lastSeenAt }, { id: "orca", lastSeenAt: null },
+  ]);
+  assert.equal(new Date(seen[2].lastSeenAt).toISOString(), seen[2].lastSeenAt);
+  assert.equal(out.stderr, "");
+});
+
+test("CLI confirm and status are explicit and do not replace the local ack command", posixOnly, async (t) => {
+  const f = await fixture(t);
+  const sender = { BOTBUS_HOME: f.baseDir, BOTBUS_PEER: "orca", BOTBUS_TOKEN_FILE: f.peersFile };
+  const recipient = { ...sender, BOTBUS_PEER: "muse" };
+  const msg = await f.post("orca", { to: "muse", thread: "cli-status", body: "example" });
+  const before = await run(["status", msg.id], sender);
+  assert.equal(before.code, 0, before.stderr);
+  assert.equal(JSON.parse(before.stdout).acknowledged, null);
+  const confirmed = await run(["confirm", String(msg.seq)], recipient);
+  assert.equal(confirmed.code, 0, confirmed.stderr);
+  assert.deepEqual(JSON.parse(confirmed.stdout), { acknowledged: true });
+  assert.equal(readCursorFile(join(f.baseDir, "cursors", "muse.cursor")), null);
+  const after = await run(["status", msg.id], sender);
+  assert.deepEqual(JSON.parse(after.stdout), { id: msg.id, stored: true, acknowledged: true, replied: false });
+});

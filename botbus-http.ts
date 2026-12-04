@@ -152,16 +152,40 @@ export async function startHttpGateway(config: PeerConfig, httpToken: string,
     inFlight++;
     try {
       if (req.method === "GET" && req.url === "/v1/inbox") return reply(res, 200, await inbox());
+      if (req.method === "GET" && req.url === "/v1/members") {
+        const bus = await connect();
+        try {
+          const members = (await bus.members(BUS_TIMEOUT)).filter(({ id }) => recipients.has(id));
+          return reply(res, 200, { members });
+        } finally { bus.close(); }
+      }
+      const statusId = req.method === "GET" ? req.url?.match(/^\/v1\/status\/([a-zA-Z0-9_.-]{1,128})$/)?.[1] : undefined;
+      if (statusId) {
+        const bus = await connect();
+        try {
+          const status = await bus.messageStatus(statusId, BUS_TIMEOUT);
+          return status ? reply(res, 200, status) : reply(res, 404, { error: "Not found" });
+        } finally { bus.close(); }
+      }
       if (req.method === "POST" && req.url === "/v1/ack") {
         const v = await jsonBody(req);
         if (Object.keys(v).length !== 1) throw new RequestError(400, "Expected only a receipt");
         const { before, seq } = readReceipt(config.token, config.peer, v.receipt);
         const current = readCursorFile(cursor) ?? "0";
         if (Number(current) >= Number(seq)) return reply(res, 200, { cursor: current });
-        // This check and the atomic write are synchronous; concurrent ACKs cannot skip letters.
         if (current !== before) throw new RequestError(409, "Acknowledge earlier letters first");
+        const bus = await connect();
+        try {
+          // Record the receipt first. If the HTTP checkpoint write fails, retrying is safe.
+          // Older daemons keep the previous local-only ACK behavior.
+          if (bus.supportsConfirm && !await bus.confirm(seq, BUS_TIMEOUT)) {
+            throw new RequestError(409, "Letter not found; refresh the inbox");
+          }
+        } finally { bus.close(); }
+        // Overlapping requests can only have confirmed the same seq or advanced it safely.
+        // advanceCursorFile rereads the current cursor and cannot rewind it.
         advanceCursorFile(cursor, seq);
-        return reply(res, 200, { cursor: seq });
+        return reply(res, 200, { cursor: readCursorFile(cursor) });
       }
       if (req.method === "POST" && req.url === "/v1/send") {
         const input = sendInput(await jsonBody(req), recipients);

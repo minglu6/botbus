@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -615,4 +615,69 @@ test("unauthenticated sockets are dropped after UNAUTH_TIMEOUT_MS", { timeout: 1
   const elapsed = Date.now() - started;
   assert.ok(elapsed >= UNAUTH_TIMEOUT_MS - 200, `closed too fast (${elapsed}ms)`);
   assert.ok(elapsed < UNAUTH_TIMEOUT_MS + 2000, `closed too slowly (${elapsed}ms)`);
+});
+
+test("member directory exposes registry and activity only, including after restart", async (t) => {
+  const f = fixture(t);
+  let bus = await f.start();
+  const muse = await f.connect(bus, "muse");
+  const human = await f.connect(bus, "human");
+  const observer = await f.connect(bus, "*");
+  await assert.rejects(observer.members(), /observer/);
+  const ts = JSON.parse(readFileSync(lastHelloPath(f.baseDir, "muse"), "utf8")).ts;
+  writeFileSync(lastHelloPath(f.baseDir, "jarvis"), '{"ts":"invalid","after":"9"}');
+  const members = await human.members();
+  assert.deepEqual(members.map(({ id }) => id), ["human", "jarvis", "muse", "orca"]);
+  assert.deepEqual(members.slice(1), [
+    { id: "jarvis", lastSeenAt: null },
+    { id: "muse", lastSeenAt: ts },
+    { id: "orca", lastSeenAt: null },
+  ]);
+  muse.close(); human.close(); observer.close();
+  await bus.close();
+  delete f.peerTokens.jarvis;
+  bus = await f.start();
+  const restarted = await f.connect(bus, "human");
+  assert.deepEqual((await restarted.members()).slice(1), [
+    { id: "muse", lastSeenAt: ts },
+    { id: "orca", lastSeenAt: null },
+  ]);
+});
+
+test("message status is participant-only, resolves replies independently, and survives a torn ACK tail", async (t) => {
+  const f = fixture(t);
+  let bus = await f.start();
+  const first = await stored(bus, "human", letter({ to: "muse", thread: "status" }));
+  const second = await stored(bus, "human", letter({ to: "muse", thread: "status" }));
+  const sender = await f.connect(bus, "human");
+  const recipient = await f.connect(bus, "muse", null);
+  const unrelated = await f.connect(bus, "orca");
+  const observer = await f.connect(bus, "*");
+  const state = { id: first.id, stored: true, acknowledged: null, replied: false };
+  assert.equal(recipient.replayed, 2);
+  assert.deepEqual(await sender.messageStatus(first.id), state);
+  assert.equal(await unrelated.messageStatus(first.id), null);
+  assert.equal(await observer.messageStatus(first.id), null);
+  assert.equal(await sender.confirm(String(first.seq)), false);
+  assert.equal(await unrelated.confirm(String(first.seq)), false);
+  await stored(bus, "orca", letter({ to: "human", thread: first.thread, replyTo: first.id }));
+  assert.deepEqual(await sender.messageStatus(first.id), state);
+  await stored(bus, "muse", letter({ to: "human", thread: first.thread, replyTo: first.id }));
+  assert.deepEqual(await recipient.messageStatus(first.id), { ...state, replied: true });
+  assert.equal(await recipient.confirm(String(first.seq)), true);
+  assert.equal(await recipient.confirm(String(first.seq)), true);
+  const journal = join(f.baseDir, "acks.jsonl");
+  assert.equal(readFileSync(journal, "utf8").split("\n").filter(Boolean).length, 1);
+  await bus.close();
+  appendFileSync(journal, '["torn');
+  bus = await f.start();
+  const query = await f.connect(bus, "human");
+  const reader = await f.connect(bus, "muse");
+  assert.deepEqual(await query.messageStatus(first.id), { ...state, replied: true, acknowledged: true });
+  assert.equal((await query.messageStatus(second.id))?.acknowledged, null);
+  assert.equal(await reader.confirm(String(second.seq)), true);
+  await bus.close();
+  bus = await f.start();
+  const again = await f.connect(bus, "human");
+  assert.equal((await again.messageStatus(second.id))?.acknowledged, true);
 });

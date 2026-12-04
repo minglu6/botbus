@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { BotBusKernel, defaultEndpoint, readCursorFile, type SendInput } from "./botbus.ts";
 import { startHttpGateway } from "./botbus-http.ts";
 import { createBotBusClient } from "./examples/http-client.mjs";
@@ -170,4 +173,85 @@ test("HTTP v1 reference client onboards an arbitrary peer using configuration on
     [reply.id, peer, "orca", ping.thread, ping.id, "pong"]);
   await existing.ack(pong.receipt);
   assert.deepEqual(await existing.inbox(), { letters: [], hasMore: false });
+});
+
+test("out-of-process inbox probe reports only its page size and does not advance the cursor", async (t) => {
+  const peer = "inbox-probe";
+  const f = await fixture(t, { [peer]: token() });
+  const bearer = token();
+  const gateway = await f.launch(peer, bearer, ["orca"]);
+  const tokenFile = join(f.home, "probe-http.token");
+  const probe = fileURLToPath(new URL("./examples/extensions/inbox-probe.mjs", import.meta.url));
+  const run = () => promisify(execFile)(process.execPath, [probe], {
+    env: {
+      BOTBUS_HTTP_ORIGIN: `http://127.0.0.1:${gateway.port}`,
+      BOTBUS_HTTP_TOKEN_FILE: tokenFile,
+    },
+    timeout: 5_000,
+  });
+  await f.post("orca", { to: "other", thread: "different-peer", body: "not visible" });
+  await f.post("orca", { to: peer, thread: "probe-mail", body: "do not print this body" });
+  writeFileSync(tokenFile, bearer, { mode: 0o600 });
+  for (let n = 0; n < 2; n++) {
+    const { stdout, stderr } = await run();
+    assert.equal(stdout, '{"pageCount":1,"hasMore":false}\n');
+    assert.equal(stderr, "");
+  }
+  assert.equal(readCursorFile(join(f.home, `${peer}-http.cursor`)), null);
+
+  writeFileSync(tokenFile, token());
+  await assert.rejects(run(), (err: { code: number, stdout: string, stderr: string }) =>
+    err.code === 1 && err.stdout === "" && err.stderr === "Inbox probe failed (HTTP 401)\n");
+  assert.equal(readCursorFile(join(f.home, `${peer}-http.cursor`)), null);
+});
+
+test("member directory intersects registry with caller's allowlist and leaks no other fields", async (t) => {
+  const f = await fixture(t);
+  await f.launch("muse", token(), ["dot"]);
+  await f.launch("other", token(), ["dot"]);
+  const bearer = token();
+  const dot = await f.launch("dot", bearer, ["muse", "orca", "nonexistent"]);
+  const client = createBotBusClient(`http://127.0.0.1:${dot.port}`, bearer);
+  assert.equal((await dot.request("/v1/members", undefined, "")).status, 401);
+  assert.equal((await dot.request("/v1/members?peer=other")).status, 404);
+  const directory = await client.members();
+  assert.deepEqual(directory, {
+    members: [{ id: "muse", lastSeenAt: directory.members[0].lastSeenAt }, { id: "orca", lastSeenAt: null }],
+  });
+  assert.equal(new Date(directory.members[0].lastSeenAt).toISOString(), directory.members[0].lastSeenAt);
+});
+
+test("HTTP ACK publishes status before advancing; legacy cursors and failures do not assert delivery", async (t) => {
+  const f = await fixture(t);
+  const fromToken = token(), toToken = token();
+  const from = await f.launch("orca", fromToken, ["muse"]);
+  const to = await f.launch("muse", toToken, ["orca"]);
+  const other = await f.launch("dot", token(), ["muse"]);
+  const sender = createBotBusClient(`http://127.0.0.1:${from.port}`, fromToken);
+  const old = await f.post("orca", { to: "muse", thread: "legacy", body: "old local cursor" });
+  const cursor = join(f.home, "muse-http.cursor");
+  writeFileSync(cursor, String(old.seq), { mode: 0o600 });
+  const first = await sender.send({ to: "muse", thread: "delivery", body: "hello", key: "hello" });
+  const second = await sender.send({ to: "muse", thread: "delivery", body: "another", key: "another" });
+  const [one, two] = (await to.request("/v1/inbox")).body.letters;
+  const firstStatus = { id: first.id, stored: true, acknowledged: null, replied: false };
+  assert.deepEqual(await sender.status(first.id), firstStatus);
+  assert.equal((await other.request("/v1/status/" + first.id)).status, 404);
+  assert.equal((await from.request("/v1/status/" + first.id, undefined, "")).status, 401);
+  assert.equal((await to.request("/v1/ack", { receipt: two.receipt })).status, 409);
+  const retries = await Promise.all([to.request("/v1/ack", { receipt: one.receipt }),
+    to.request("/v1/ack", { receipt: one.receipt })]);
+  assert.deepEqual(retries.map(x => x.status), [200, 200]);
+  assert.deepEqual(await sender.status(first.id), { ...firstStatus, acknowledged: true });
+  assert.equal((await sender.status(old.id)).acknowledged, null);
+  assert.equal(readCursorFile(cursor), String(first.seq));
+
+  // Prevent a new append without changing existing in-memory confirmations.
+  const journal = join(f.home, "acks.jsonl");
+  rmSync(journal);
+  mkdirSync(journal);
+  assert.equal((await to.request("/v1/ack", { receipt: two.receipt })).status, 503);
+  assert.equal((await sender.status(second.id)).acknowledged, null);
+  assert.equal(readCursorFile(cursor), String(first.seq));
+  assert.deepEqual((await to.request("/v1/inbox")).body.letters.map((x: { id: string }) => x.id), [second.id]);
 });

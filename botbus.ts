@@ -28,6 +28,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -170,6 +171,13 @@ export function parseStoredLetter(line: string): Letter {
 // 2. Store: threads/<thread>.jsonl, appended and loaded into memory
 // =============================================================================
 
+export interface MessageStatus {
+  id: string;
+  stored: true;
+  acknowledged: true | null;
+  replied: boolean;
+}
+
 export class MailStore {
   public readonly threadsDir: string;
   private readonly threads = new Map<string, Letter[]>();
@@ -178,9 +186,13 @@ export class MailStore {
   /** Letters that botbus v1 withdrew at their sender's request: kept in the log, never delivered. */
   private readonly withdrawn = new Set<string>();
   private writeFailure?: Error;
+  private readonly receiptPath: string;
+  private readonly confirmed = new Set<string>();
+  private receiptFailure?: Error;
 
   constructor(baseDir: string) {
     this.threadsDir = join(baseDir, "threads");
+    this.receiptPath = join(baseDir, "acks.jsonl");
     mkdirSync(this.threadsDir, { recursive: true, mode: 0o700 });
     const loaded: Letter[] = [];
     const withdrawals: Letter[] = [];
@@ -213,6 +225,51 @@ export class MailStore {
         this.withdrawn.add(target.id);
       }
     }
+    let receipts = "";
+    try {
+      assertSecretFile(this.receiptPath, "ACK log");
+      receipts = readFileSync(this.receiptPath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    for (const line of receipts.split("\n")) {
+      if (!line) continue;
+      // Match the original append, not just the seq, in case the store was restored.
+      // A torn append is ignored, never taken as evidence of delivery.
+      try {
+        const entry: unknown = JSON.parse(line);
+        const letter = Array.isArray(entry) && typeof entry[0] === "string" ? this.byId.get(entry[0]) : undefined;
+        if (letter && line === this.receiptEntry(letter)) this.confirmed.add(letter.id);
+      } catch { /* ignore an incomplete record */ }
+    }
+  }
+
+  private receiptEntry(letter: Letter): string {
+    return JSON.stringify([letter.id, letter.seq, letter.ts]);
+  }
+
+  public confirm(peer: string, seq: string): boolean {
+    const letter = this.ordered[cursorNumber(seq) - 1];
+    if (!letter || letter.to !== peer || peer === "*" || this.withdrawn.has(letter.id)) return false;
+    if (this.confirmed.has(letter.id)) return true;
+    if (this.receiptFailure) throw this.receiptFailure;
+    try {
+      // A leading newline separates a new append from a torn one after restart.
+      appendFileSync(this.receiptPath, "\n" + this.receiptEntry(letter) + "\n", { mode: 0o600, flush: true });
+    } catch (cause) {
+      this.receiptFailure = new Error("ACK write failed; inspect the log and restart the bus", { cause });
+      throw this.receiptFailure;
+    }
+    this.confirmed.add(letter.id);
+    return true;
+  }
+
+  public messageStatus(peer: string, id: string): MessageStatus | null {
+    const letter = this.byId.get(id);
+    if (!letter || peer === "*" || (letter.from !== peer && letter.to !== peer)) return null;
+    const replied = this.readThread(letter.thread).some(reply =>
+      reply.replyTo === id && reply.from === letter.to && reply.to === letter.from && !this.withdrawn.has(reply.id));
+    return { id, stored: true, acknowledged: this.confirmed.has(id) ? true : null, replied };
   }
 
   private index(letter: Letter): void {
@@ -689,8 +746,24 @@ export class BotBusKernel {
         await this.hello(message, socket, ctx);
         return;
       }
+      if (message.type === "members") {
+        if (peer === "*") throw new Error("The observer cannot query the member directory");
+        const members = await this.memberDirectory();
+        ctx.write({ type: "members", req: message.req, members });
+        return;
+      }
       await this.enqueue(() => {
         if (socket.destroyed) return;
+        if (message!.type === "status") {
+          if (typeof message!.id !== "string" || !SAFE_ID_RE.test(message!.id)) throw new Error("Invalid letter ID");
+          ctx.write({ type: "status", req: message!.req, status: this.store.messageStatus(peer, message!.id) });
+          return;
+        }
+        if (message!.type === "confirm") {
+          if (typeof message!.seq !== "string") throw new Error("Invalid confirmation sequence");
+          ctx.write({ type: "confirmed", req: message!.req, acknowledged: this.store.confirm(peer, message!.seq) });
+          return;
+        }
         if (message!.type !== "send") throw new Error("Unknown request; send letters with type \"send\"");
         if (peer === "*") throw new Error("The read-only observer cannot send");
         const { letter, duplicate } = this.accept(peer, message!);
@@ -736,6 +809,23 @@ export class BotBusKernel {
     }
   }
 
+  private async memberDirectory(): Promise<MemberStatus[]> {
+    const members: MemberStatus[] = [];
+    for (const id of [...this.tokenHashes.keys()].sort()) {
+      if (id === "*") continue;
+      let lastSeenAt: string | null = null;
+      try {
+        const record: unknown = JSON.parse(await readFile(lastHelloPath(this.baseDir, id), "utf8"));
+        if (isRecord(record) && typeof record.ts === "string" &&
+            new Date(record.ts).toISOString() === record.ts) lastSeenAt = record.ts;
+      } catch {
+        // Unavailable or malformed activity is unknown; membership comes only from the registry.
+      }
+      members.push({ id, lastSeenAt });
+    }
+    return members;
+  }
+
   private recordLastHello(peer: string, after: string | null): void {
     const dir = join(this.baseDir, LAST_HELLO_DIR);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -769,7 +859,7 @@ export class BotBusKernel {
     if (!snapshot || socket.destroyed) return;
     ctx.setPeer(id);
     for (const letter of snapshot.inbox) ctx.write({ type: "letter", letter });
-    ctx.write({ type: "ready", latest: snapshot.latest, replayed: snapshot.replayed });
+    ctx.write({ type: "ready", latest: snapshot.latest, replayed: snapshot.replayed, confirms: true });
     if (wantInbox) await this.enqueue(() => this.releaseLiveBuffer(id, socket));
   }
 
@@ -853,6 +943,11 @@ export class BotBusKernel {
 // 4. Client
 // =============================================================================
 
+export interface MemberStatus {
+  id: string;
+  lastSeenAt: string | null;
+}
+
 export interface BusClientOptions {
   token: string;
   /** Read the inbox after this seq (`null`: from the start), then live. Omit to only send. */
@@ -867,6 +962,7 @@ export class BotBusClient {
   public readonly disconnected: Promise<void>;
   /** The bus's latest seq when this connection said hello. */
   public latest = "0";
+  public supportsConfirm = false;
   /** How many inbox letters the bus replayed before `ready`; they are first in `onLetter`. */
   public replayed = 0;
   private readonly socket: Socket;
@@ -916,6 +1012,7 @@ export class BotBusClient {
       if (ready.type !== "ready") throw new Error(String(ready.error ?? "Bus refused the connection"));
       client.latest = String(ready.latest);
       client.replayed = Number(ready.replayed) || 0;
+      client.supportsConfirm = ready.confirms === true;
       return client;
     } catch (error) {
       client.close();
@@ -958,6 +1055,42 @@ export class BotBusClient {
       return { status: reply.duplicate ? "duplicate" : "stored", letter: reply.letter as unknown as Letter };
     }
     return { status: "rejected", error: String(reply.error ?? "Bus refused the letter") };
+  }
+
+  public async messageStatus(id: string, timeoutMs = 5_000): Promise<MessageStatus | null> {
+    const req = "r" + ++this.nextReq;
+    const response = await this.request(req, { type: "status", req, id }, timeoutMs);
+    if (response.type !== "status") throw new Error(String(response.error ?? "Bus refused the status query"));
+    if (response.status === null) return null;
+    if (!isRecord(response.status) || response.status.id !== id || response.status.stored !== true ||
+        (response.status.acknowledged !== null && response.status.acknowledged !== true) ||
+        typeof response.status.replied !== "boolean") throw new Error("Invalid status response");
+    const { stored, acknowledged, replied } = response.status;
+    return { id, stored, acknowledged, replied };
+  }
+
+  public async confirm(seq: string, timeoutMs = 5_000): Promise<boolean> {
+    const req = "r" + ++this.nextReq;
+    const response = await this.request(req, { type: "confirm", req, seq }, timeoutMs);
+    if (response.type !== "confirmed" || typeof response.acknowledged !== "boolean") {
+      throw new Error(String(response.error ?? "Bus refused the confirmation"));
+    }
+    return response.acknowledged;
+  }
+
+  public async members(timeoutMs = 5_000): Promise<MemberStatus[]> {
+    const req = `r${++this.nextReq}`;
+    const response = await this.request(req, { type: "members", req }, timeoutMs);
+    if (response.type !== "members" || !Array.isArray(response.members)) {
+      throw new Error(String(response.error ?? "Bus refused the member directory"));
+    }
+    return response.members.map((member: unknown) => {
+      if (!isRecord(member) || typeof member.id !== "string" || !SAFE_ID_RE.test(member.id) ||
+          (member.lastSeenAt !== null && typeof member.lastSeenAt !== "string")) {
+        throw new Error("Invalid member directory response");
+      }
+      return { id: member.id, lastSeenAt: member.lastSeenAt } as MemberStatus;
+    });
   }
 
   public close(): void {
@@ -1851,6 +1984,26 @@ async function cliPull(args: string[]): Promise<number> {
   return 0;
 }
 
+async function cliMessageStatus(args: string[], confirm: boolean): Promise<void> {
+  const { values, positionals } = parseCli(args, PEER_OPTIONS, true);
+  if (positionals.length !== 1) throw new Error(confirm ? "confirm needs a letter seq" : "status needs a letter ID");
+  const { peer, endpoint, token } = resolvePeerConfig(values);
+  const client = await BotBusClient.connect(peer, endpoint, { token });
+  try {
+    const value = confirm ? await client.confirm(positionals[0]) : await client.messageStatus(positionals[0]);
+    if (!value) throw new Error("Letter not found");
+    await writeStdout(JSON.stringify(confirm ? { acknowledged: true } : value) + "\n");
+  } finally { client.close(); }
+}
+
+async function cliMembers(args: string[]): Promise<void> {
+  const { values } = parseCli(args, PEER_OPTIONS);
+  const { peer, endpoint, token } = resolvePeerConfig(values);
+  const client = await BotBusClient.connect(peer, endpoint, { token });
+  try { await writeStdout(`${JSON.stringify({ members: await client.members() })}\n`); }
+  finally { client.close(); }
+}
+
 async function cliAck(args: string[]): Promise<number> {
   const { values, positionals } = parseCli(args, {
     peer: { type: "string" }, "cursor-file": { type: "string" },
@@ -1963,6 +2116,9 @@ const USAGE = `Usage: node botbus.ts <command>
   send --to <peer> --thread T (--body TEXT | --body-file PATH|-) [--reply-to ID] [--idempotency-key K] [--ref URI]...
   pull [--once] [--no-advance] [--cursor-file PATH]
   ack <seq> [--cursor-file PATH]
+  members
+  status <letter-id>
+  confirm <seq>             # record receipt on the bus; does not advance local CLI cursor
   orca-bridge --bot <name> [--orca-bin PATH] [--orca-from HANDLE] [--once]
   forward --listen 127.0.0.1:PORT --to <tailnet-ip>:PORT [--socks5 HOST:PORT | --http-proxy HOST:PORT |
           --connect-cmd CMD | --tailscale PATH [--tailscale-socket PATH]]
@@ -2010,6 +2166,9 @@ async function main(): Promise<void> {
     case "send": process.exitCode = await cliSend(rest); return;
     case "pull": process.exitCode = await cliPull(rest); return;
     case "ack": process.exitCode = await cliAck(rest); return;
+    case "members": return cliMembers(rest);
+    case "status": return cliMessageStatus(rest, false);
+    case "confirm": return cliMessageStatus(rest, true);
     case "orca-bridge": process.exitCode = await cliOrcaBridge(rest); return;
     case "forward": process.exitCode = await cliForward(rest); return;
     case "help": case "--help": case "-h": console.log(USAGE); return;
