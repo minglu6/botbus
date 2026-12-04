@@ -53,7 +53,8 @@ writeFileSync(`${process.env.BOTBUS_HOME}/peers.json`, JSON.stringify(t, null, 2
 The optional [HTTP gateway](docs/http-gateway.md) exposes a single peer’s inbox, acknowledgments
 and allowlisted sending to HTTPS clients via a separate reverse proxy or tunnel. It uses the same
 BotBus daemon and peer registry; it does not implement another mailbox or open the raw bus to the
-internet.
+internet. To connect another client, use the [HTTP v1 contract](docs/http-v1.md) and
+[dependency-free client example](examples/http-client.mjs).
 
 ## Orca bridge
 
