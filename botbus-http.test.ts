@@ -6,12 +6,13 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { BotBusKernel, defaultEndpoint, readCursorFile, type SendInput } from "./botbus.ts";
 import { startHttpGateway } from "./botbus-http.ts";
+import { createBotBusClient } from "./examples/http-client.mjs";
 
 const token = () => randomBytes(32).toString("hex");
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, extraPeers: Record<string, string> = {}) {
   const home = mkdtempSync(join(tmpdir(), "bb-http-"));
-  const peerTokens = { dot: token(), muse: token(), orca: token(), other: token() };
+  const peerTokens: Record<string, string> = { dot: token(), muse: token(), orca: token(), other: token(), ...extraPeers };
   const endpoint = defaultEndpoint(home);
   const bus = new BotBusKernel({ baseDir: home, peerTokens });
   const running: Awaited<ReturnType<typeof startHttpGateway>>[] = [];
@@ -129,4 +130,44 @@ test("gateways isolate peers and reject unknown routes, spoofed identity and for
   assert.equal((await other.request("/v1/send", { ...message, body: "x".repeat(129 * 1024) })).status, 413);
   assert.equal((await other.request("/v1/send", message)).status, 201);
   assert.equal(f.bus.store.readThread("beta").at(-1)?.from, "other");
+});
+
+test("HTTP v1 reference client onboards an arbitrary peer using configuration only", async (t) => {
+  const peer = "support-bot";
+  const f = await fixture(t, { [peer]: token() });
+  const senderBearer = token(), newPeerBearer = token();
+  const sender = await f.launch("orca", senderBearer, [peer]);
+  const newcomer = await f.launch(peer, newPeerBearer, ["orca"]);
+  const senderOrigin = `http://127.0.0.1:${sender.port}`;
+  const newcomerOrigin = `http://127.0.0.1:${newcomer.port}`;
+  const existing = createBotBusClient(senderOrigin, senderBearer);
+  let added = createBotBusClient(newcomerOrigin, newPeerBearer);
+  await assert.rejects(createBotBusClient(newcomerOrigin, senderBearer).inbox(), { status: 401 });
+
+  const sent = await existing.send({ to: peer, thread: "onboarding", body: "ping", key: "ping-1" });
+  assert.equal(sent.status, "stored");
+  const page = await added.inbox();
+  assert.equal(page.hasMore, false);
+  assert.equal(page.letters.length, 1);
+  const [ping] = page.letters;
+  assert.deepEqual([ping.id, ping.from, ping.to, ping.thread, ping.body, ping.replyTo],
+    [sent.id, "orca", peer, "onboarding", "ping", null]);
+
+  // Recreating the client without ACK models a worker crashing before checkpointing.
+  added = createBotBusClient(newcomerOrigin, newPeerBearer);
+  assert.equal((await added.inbox()).letters[0].id, ping.id);
+  const payload = { to: ping.from, thread: ping.thread, body: "pong", key: `reply-${ping.id}`, replyTo: ping.id };
+  const reply = await added.send(payload);
+  const replayedReply = await added.send(payload);
+  assert.deepEqual([replayedReply.status, replayedReply.id], ["duplicate", reply.id]);
+  assert.deepEqual(await added.ack(ping.receipt), { cursor: String(ping.seq) });
+  assert.deepEqual(await added.inbox(), { letters: [], hasMore: false });
+
+  const replies = await existing.inbox();
+  assert.equal(replies.letters.length, 1);
+  const [pong] = replies.letters;
+  assert.deepEqual([pong.id, pong.from, pong.to, pong.thread, pong.replyTo, pong.body],
+    [reply.id, peer, "orca", ping.thread, ping.id, "pong"]);
+  await existing.ack(pong.receipt);
+  assert.deepEqual(await existing.inbox(), { letters: [], hasMore: false });
 });

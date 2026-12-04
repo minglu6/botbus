@@ -40,21 +40,9 @@ cursor. Rotating the Bus token invalidates outstanding receipts; fetch the inbox
 
 ## API
 
-Every endpoint requires `Authorization: Bearer <HTTP token>`. POST bodies must be JSON and are
-limited to 128 KiB. The gateway never treats the text as commands.
-
-| Method | Path | Behavior |
-| --- | --- | --- |
-| GET | `/v1/inbox` | Up to 10 pending letters, each with a signed `receipt`; `hasMore` signals another page. Reading does not advance the cursor. |
-| POST | `/v1/ack` | Send `{"receipt":"..."}` after processing one letter. ACK in inbox order; an out-of-order receipt returns `409`. An already acknowledged valid receipt can be retried. |
-| POST | `/v1/send` | Send `{"to":"muse","thread":"smoke-test","body":"ping","key":"ping-01"}`. To reply, also send `replyTo` with the original letter ID and keep its `thread`. Text only; artifact references and caller-supplied sender fields are not accepted. |
-
-A stored send returns `201`; retrying the same payload with the same key in the same thread returns
-`200` with the original ID. Reusing that key in that thread with different content yields `409`.
-Inbox consumption is at least once; deduplicate by letter `id`. Paging limits the HTTP response,
-but the existing Bus protocol still replays the backlog to the local gateway on each fetch. This
-is an adapter for small peer mailboxes, not a bulk message broker. It does not wake a client or
-poll for it.
+This gateway is the reference implementation of the [BotBus HTTP v1 contract](http-v1.md).
+It serves a small peer mailbox, not a bulk broker: paging bounds the HTTP response, but the
+native bus still replays the backlog to the local gateway on each fetch.
 
 ## Remote access
 
