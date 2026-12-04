@@ -590,19 +590,22 @@ test("serve refuses a world-readable data directory, peers.json, or token file",
   assert.match(looseToken.stderr, /Token file .*chmod 600/);
 });
 
-test("CLI members reports the authenticated registry without exposing credentials", posixOnly, async (t) => {
+test("CLI heartbeat and member directory require an explicit authenticated report", posixOnly, async (t) => {
   const f = await fixture(t);
-  const out = await run(["members"], {
-    BOTBUS_PEER: "muse", BOTBUS_ENDPOINT: f.tcp, BOTBUS_TOKEN_FILE: f.tokenFile,
-  });
-  assert.equal(out.code, 0, out.stderr);
-  const seen = JSON.parse(out.stdout).members;
-  assert.deepEqual(seen, [
-    { id: "human", lastSeenAt: null }, { id: "jarvis", lastSeenAt: null },
-    { id: "muse", lastSeenAt: seen[2].lastSeenAt }, { id: "orca", lastSeenAt: null },
+  const env = { BOTBUS_PEER: "muse", BOTBUS_ENDPOINT: f.tcp, BOTBUS_TOKEN_FILE: f.tokenFile };
+  const initial = await run(["members"], env);
+  assert.equal(initial.code, 0, initial.stderr);
+  const unseen = (id: string) => ({ id, lastHeartbeatAt: null, state: "unknown" });
+  assert.deepEqual(JSON.parse(initial.stdout).members, ["human", "jarvis", "muse", "orca"].map(unseen));
+  const heartbeat = await run(["heartbeat"], env);
+  assert.equal(heartbeat.code, 0, heartbeat.stderr);
+  const { lastHeartbeatAt } = JSON.parse(heartbeat.stdout);
+  assert.equal(new Date(lastHeartbeatAt).toISOString(), lastHeartbeatAt);
+  const after = await run(["members"], env);
+  assert.equal(after.code, 0, after.stderr);
+  assert.deepEqual(JSON.parse(after.stdout).members, [
+    unseen("human"), unseen("jarvis"), { id: "muse", lastHeartbeatAt, state: "active" }, unseen("orca"),
   ]);
-  assert.equal(new Date(seen[2].lastSeenAt).toISOString(), seen[2].lastSeenAt);
-  assert.equal(out.stderr, "");
 });
 
 test("CLI confirm and status are explicit and do not replace the local ack command", posixOnly, async (t) => {

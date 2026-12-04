@@ -28,7 +28,6 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { readFile } from "node:fs/promises";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -89,6 +88,7 @@ export const MAX_THREAD_FILES = 4096;
 /** After a timed-out `orca` child is sent SIGTERM, wait this long then SIGKILL. */
 export const ORCA_SIGKILL_AFTER_MS = 2_000;
 export const LAST_HELLO_DIR = "last-hello";
+export const HEARTBEAT_TTL_MS = 90_000;
 
 export function lastHelloPath(baseDir: string, peer: string): string {
   if (!SAFE_ID_RE.test(peer) && peer !== "*") throw new Error(`Invalid peer id for last-hello: ${peer}`);
@@ -448,6 +448,7 @@ export class BotBusKernel {
   private readonly lockPath: string;
   private readonly log: (message: string) => void;
   private readonly tokenHashes = new Map<string, Buffer>();
+  private readonly heartbeats = new Map<string, { at: string; monotonic: number }>();
   /** Equal-length stand-in so unknown-peer hellos still do a timing-safe compare. */
   private readonly dummyTokenHash = randomBytes(32);
   private readonly listeners = new Map<string, Set<LivePeer>>();
@@ -748,8 +749,18 @@ export class BotBusKernel {
       }
       if (message.type === "members") {
         if (peer === "*") throw new Error("The observer cannot query the member directory");
-        const members = await this.memberDirectory();
+        const members = this.memberDirectory();
         ctx.write({ type: "members", req: message.req, members });
+        return;
+      }
+      if (message.type === "heartbeat") {
+        if (peer === "*") throw new Error("The observer cannot send a heartbeat");
+        if (Object.keys(message).some(key => key !== "type" && key !== "req")) {
+          throw new Error("A heartbeat has no payload");
+        }
+        const at = new Date().toISOString();
+        this.heartbeats.set(peer, { at, monotonic: performance.now() });
+        ctx.write({ type: "heartbeat", req: message.req, lastHeartbeatAt: at });
         return;
       }
       await this.enqueue(() => {
@@ -809,21 +820,16 @@ export class BotBusKernel {
     }
   }
 
-  private async memberDirectory(): Promise<MemberStatus[]> {
-    const members: MemberStatus[] = [];
-    for (const id of [...this.tokenHashes.keys()].sort()) {
-      if (id === "*") continue;
-      let lastSeenAt: string | null = null;
-      try {
-        const record: unknown = JSON.parse(await readFile(lastHelloPath(this.baseDir, id), "utf8"));
-        if (isRecord(record) && typeof record.ts === "string" &&
-            new Date(record.ts).toISOString() === record.ts) lastSeenAt = record.ts;
-      } catch {
-        // Unavailable or malformed activity is unknown; membership comes only from the registry.
-      }
-      members.push({ id, lastSeenAt });
-    }
-    return members;
+  private memberDirectory(): MemberStatus[] {
+    const now = performance.now();
+    return [...this.tokenHashes.keys()].filter(id => id !== "*").sort().map(id => {
+      const beat = this.heartbeats.get(id);
+      return {
+        id,
+        lastHeartbeatAt: beat?.at ?? null,
+        state: !beat ? "unknown" : now - beat.monotonic < HEARTBEAT_TTL_MS ? "active" : "stale",
+      };
+    });
   }
 
   private recordLastHello(peer: string, after: string | null): void {
@@ -945,7 +951,8 @@ export class BotBusKernel {
 
 export interface MemberStatus {
   id: string;
-  lastSeenAt: string | null;
+  lastHeartbeatAt: string | null;
+  state: "unknown" | "active" | "stale";
 }
 
 export interface BusClientOptions {
@@ -1078,18 +1085,28 @@ export class BotBusClient {
     return response.acknowledged;
   }
 
+  public async heartbeat(timeoutMs = 5_000): Promise<string> {
+    const req = "r" + ++this.nextReq;
+    const response = await this.request(req, { type: "heartbeat", req }, timeoutMs);
+    if (response.type !== "heartbeat" || typeof response.lastHeartbeatAt !== "string") {
+      throw new Error(String(response.error ?? "Bus refused the heartbeat"));
+    }
+    return response.lastHeartbeatAt;
+  }
+
   public async members(timeoutMs = 5_000): Promise<MemberStatus[]> {
-    const req = `r${++this.nextReq}`;
+    const req = "r" + ++this.nextReq;
     const response = await this.request(req, { type: "members", req }, timeoutMs);
     if (response.type !== "members" || !Array.isArray(response.members)) {
       throw new Error(String(response.error ?? "Bus refused the member directory"));
     }
     return response.members.map((member: unknown) => {
       if (!isRecord(member) || typeof member.id !== "string" || !SAFE_ID_RE.test(member.id) ||
-          (member.lastSeenAt !== null && typeof member.lastSeenAt !== "string")) {
-        throw new Error("Invalid member directory response");
+          (member.state !== "unknown" && member.state !== "active" && member.state !== "stale") ||
+          (member.state === "unknown" ? member.lastHeartbeatAt !== null : typeof member.lastHeartbeatAt !== "string")) {
+        throw new Error("Invalid member heartbeat response");
       }
-      return { id: member.id, lastSeenAt: member.lastSeenAt } as MemberStatus;
+      return { id: member.id, lastHeartbeatAt: member.lastHeartbeatAt, state: member.state } as MemberStatus;
     });
   }
 
@@ -1996,11 +2013,14 @@ async function cliMessageStatus(args: string[], confirm: boolean): Promise<void>
   } finally { client.close(); }
 }
 
-async function cliMembers(args: string[]): Promise<void> {
+async function cliMembers(args: string[], heartbeat = false): Promise<void> {
   const { values } = parseCli(args, PEER_OPTIONS);
   const { peer, endpoint, token } = resolvePeerConfig(values);
   const client = await BotBusClient.connect(peer, endpoint, { token });
-  try { await writeStdout(`${JSON.stringify({ members: await client.members() })}\n`); }
+  try {
+    const result = heartbeat ? { lastHeartbeatAt: await client.heartbeat() } : { members: await client.members() };
+    await writeStdout(JSON.stringify(result) + "\n");
+  }
   finally { client.close(); }
 }
 
@@ -2117,6 +2137,7 @@ const USAGE = `Usage: node botbus.ts <command>
   pull [--once] [--no-advance] [--cursor-file PATH]
   ack <seq> [--cursor-file PATH]
   members
+  heartbeat                 # send one authenticated heartbeat for this peer
   status <letter-id>
   confirm <seq>             # record receipt on the bus; does not advance local CLI cursor
   orca-bridge --bot <name> [--orca-bin PATH] [--orca-from HANDLE] [--once]
@@ -2167,6 +2188,7 @@ async function main(): Promise<void> {
     case "pull": process.exitCode = await cliPull(rest); return;
     case "ack": process.exitCode = await cliAck(rest); return;
     case "members": return cliMembers(rest);
+    case "heartbeat": return cliMembers(rest, true);
     case "status": return cliMessageStatus(rest, false);
     case "confirm": return cliMessageStatus(rest, true);
     case "orca-bridge": process.exitCode = await cliOrcaBridge(rest); return;

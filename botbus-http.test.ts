@@ -205,20 +205,27 @@ test("out-of-process inbox probe reports only its page size and does not advance
   assert.equal(readCursorFile(join(f.home, `${peer}-http.cursor`)), null);
 });
 
-test("member directory intersects registry with caller's allowlist and leaks no other fields", async (t) => {
+test("HTTP heartbeat updates only its authenticated peer and directory respects allowlists", async (t) => {
   const f = await fixture(t);
-  await f.launch("muse", token(), ["dot"]);
+  const museBearer = token();
+  const muse = await f.launch("muse", museBearer, ["dot"]);
   await f.launch("other", token(), ["dot"]);
   const bearer = token();
   const dot = await f.launch("dot", bearer, ["muse", "orca", "nonexistent"]);
   const client = createBotBusClient(`http://127.0.0.1:${dot.port}`, bearer);
+  const museClient = createBotBusClient(`http://127.0.0.1:${muse.port}`, museBearer);
+  const unseen = (id: string) => ({ id, lastHeartbeatAt: null, state: "unknown" });
   assert.equal((await dot.request("/v1/members", undefined, "")).status, 401);
   assert.equal((await dot.request("/v1/members?peer=other")).status, 404);
-  const directory = await client.members();
-  assert.deepEqual(directory, {
-    members: [{ id: "muse", lastSeenAt: directory.members[0].lastSeenAt }, { id: "orca", lastSeenAt: null }],
-  });
-  assert.equal(new Date(directory.members[0].lastSeenAt).toISOString(), directory.members[0].lastSeenAt);
+  assert.equal((await muse.request("/v1/heartbeat", { peer: "orca" }, "")).status, 401);
+  assert.equal((await muse.request("/v1/heartbeat", { peer: "orca" })).status, 400);
+  await museClient.inbox();
+  assert.deepEqual(await client.members(), { members: [unseen("muse"), unseen("orca")] });
+  const beat = await museClient.heartbeat();
+  assert.equal(new Date(beat.lastHeartbeatAt).toISOString(), beat.lastHeartbeatAt);
+  assert.deepEqual(await client.members(), { members: [
+    { id: "muse", lastHeartbeatAt: beat.lastHeartbeatAt, state: "active" }, unseen("orca"),
+  ] });
 });
 
 test("HTTP ACK publishes status before advancing; legacy cursors and failures do not assert delivery", async (t) => {

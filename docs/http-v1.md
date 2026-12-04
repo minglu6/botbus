@@ -8,7 +8,7 @@ can use any HTTP library; [this Node example](../examples/http-client.mjs) uses 
 ## Endpoints
 
 Use the configured origin, send `Authorization: Bearer <gateway-token>` on every request, and
-set `Content-Type: application/json` on POST. Endpoint names are exact, without query parameters.
+set `Content-Type: application/json` on POST requests with a JSON body. Endpoint names are exact, without query parameters.
 If the HTTPS ingress requires a second credential, send it in the ingress-specific headers.
 Do not follow redirects with credentials. The gateway returns JSON and does not cache inbox data.
 
@@ -16,7 +16,8 @@ Do not follow redirects with credentials. The gateway returns JSON and does not 
 | --- | --- | --- |
 | `POST /v1/send` with `{to, thread, body, key, replyTo?}` | `201 {status:"stored",id,seq,thread,to}` or `200` with the same fields and `status:"duplicate"` | The bus stored the letter or already had the same send. This says nothing about recipient activity. |
 | `GET /v1/status/<id>` | `200 {id,stored:true,acknowledged,replied}` | Original sender or recipient only; nonparticipants and unknown IDs return the same `404`. |
-| `GET /v1/members` | `200 {members:[{id,lastSeenAt}]}` | Registered peers in this gateway's outbound allowlist, sorted by ID. `lastSeenAt` is an ISO 8601 UTC timestamp or null. |
+| `GET /v1/members` | `200 {members:[{id,lastHeartbeatAt,state}]}` | Registered peers in this gateway's outbound allowlist, sorted by ID. |
+| `POST /v1/heartbeat` (no body) | `200 {lastHeartbeatAt}` | Report a heartbeat for the peer authenticated by this gateway. The server supplies the ISO 8601 UTC timestamp. |
 | `GET /v1/inbox` | `200 {letters,hasMore}` | Returns up to ten unacknowledged letters for the authenticated peer in sequence order. It does not advance the checkpoint. |
 | `POST /v1/ack` with `{receipt}` | `200 {cursor}` | Advances that peer's gateway checkpoint or confirms a valid ACK already applied. On a capable daemon this records a confirmation before advancing; the sender can query it but is not notified. |
 
@@ -24,9 +25,15 @@ The sender is set by authentication; a client cannot supply it. `body` is nonemp
 instructions to execute); `thread`, `key` and a non-null `replyTo` are 1–128 letters, digits,
 underscores, periods or hyphens. For a reply keep the original `thread`, address the original
 sender, and set `replyTo` to the original `id`. The original must exist in that thread.
-Requests are limited to 128 KiB. HTTP v1 does not support attachments or live presence. Member status reflects the last successful authentication on behalf
-of a peer (which may be from its gateway), not whether its application is currently online.
-A gateway paired with an older daemon may return `503` for the member directory and status routes.
+Requests are limited to 128 KiB. HTTP v1 does not support attachments or live presence. The member directory reports explicit application heartbeats. It does
+not count opening a connection, reading mail or a gateway health check. Have the peer worker
+report every 30 seconds: `state` is `active` until 90 seconds after the latest heartbeat, then
+`stale`. `unknown` means no report since the daemon started, and `lastHeartbeatAt` is then null.
+A fresh heartbeat indicates a recently responding worker, not proof of reachability at this
+instant. Heartbeats have no timer or on-disk state in the daemon; freshness uses a monotonic clock.
+
+A gateway paired with an older daemon may return `503` for the member directory, heartbeat and
+status routes.
 Without receipt support on the daemon, ACKs still advance the legacy gateway cursor without
 publishing a receipt. Old gateway or CLI cursors are not proof of a recorded receipt.
 

@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
-  AUTH_MAX_LINE_BYTES, BotBusClient, BotBusKernel, MAX_BODY_BYTES, MAX_CONNECTIONS, MAX_REFS, MAX_REF_BYTES,
+  AUTH_MAX_LINE_BYTES, BotBusClient, BotBusKernel, HEARTBEAT_TTL_MS, MAX_BODY_BYTES, MAX_CONNECTIONS, MAX_REFS, MAX_REF_BYTES,
   MAX_THREAD_FILES, UNAUTH_MAX_LINE_BYTES, UNAUTH_TIMEOUT_MS, keyedLetterId, lastHelloPath,
   type Letter, type SendInput,
 } from "./botbus.ts";
@@ -617,31 +617,33 @@ test("unauthenticated sockets are dropped after UNAUTH_TIMEOUT_MS", { timeout: 1
   assert.ok(elapsed < UNAUTH_TIMEOUT_MS + 2000, `closed too slowly (${elapsed}ms)`);
 });
 
-test("member directory exposes registry and activity only, including after restart", async (t) => {
+test("explicit heartbeat expires and never uses successful connection logs", async (t) => {
   const f = fixture(t);
+  let now = 1_000;
+  t.mock.method(performance, "now", () => now);
   let bus = await f.start();
-  const muse = await f.connect(bus, "muse");
+  const muse = await f.connect(bus, "muse", null);
   const human = await f.connect(bus, "human");
   const observer = await f.connect(bus, "*");
   await assert.rejects(observer.members(), /observer/);
-  const ts = JSON.parse(readFileSync(lastHelloPath(f.baseDir, "muse"), "utf8")).ts;
-  writeFileSync(lastHelloPath(f.baseDir, "jarvis"), '{"ts":"invalid","after":"9"}');
-  const members = await human.members();
-  assert.deepEqual(members.map(({ id }) => id), ["human", "jarvis", "muse", "orca"]);
-  assert.deepEqual(members.slice(1), [
-    { id: "jarvis", lastSeenAt: null },
-    { id: "muse", lastSeenAt: ts },
-    { id: "orca", lastSeenAt: null },
-  ]);
-  muse.close(); human.close(); observer.close();
+  await assert.rejects(observer.heartbeat(), /observer/);
+  const unseen = (id: string) => ({ id, state: "unknown", lastHeartbeatAt: null });
+  assert.ok(existsSync(lastHelloPath(f.baseDir, "muse")));
+  assert.deepEqual(await human.members(), ["human", "jarvis", "muse", "orca"].map(unseen));
+  const ts = await muse.heartbeat();
+  assert.equal(new Date(ts).toISOString(), ts);
+  assert.deepEqual((await human.members())[2], { id: "muse", state: "active", lastHeartbeatAt: ts });
+  now += HEARTBEAT_TTL_MS - 1;
+  assert.equal((await human.members())[2].state, "active");
+  now++;
+  assert.deepEqual((await human.members())[2], { id: "muse", state: "stale", lastHeartbeatAt: ts });
+  await muse.heartbeat();
+  assert.equal((await human.members())[2].state, "active");
   await bus.close();
   delete f.peerTokens.jarvis;
   bus = await f.start();
   const restarted = await f.connect(bus, "human");
-  assert.deepEqual((await restarted.members()).slice(1), [
-    { id: "muse", lastSeenAt: ts },
-    { id: "orca", lastSeenAt: null },
-  ]);
+  assert.deepEqual(await restarted.members(), ["human", "muse", "orca"].map(unseen));
 });
 
 test("message status is participant-only, resolves replies independently, and survives a torn ACK tail", async (t) => {

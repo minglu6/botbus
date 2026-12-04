@@ -97,22 +97,23 @@ do not backfill confirmations. The absence of a durable confirmation is always *
 
 ### Member status
 
-Use `node botbus.ts members` or `GET /v1/members`.
+Use `node botbus.ts members` or `GET /v1/members`. The directory reads peer IDs from the existing
+registry and, for HTTP, intersects them with the caller's outbound allowlist. Membership and
+liveness are separate: a registered peer starts as `unknown`, becomes `active` after an explicit
+heartbeat, and becomes `stale` after 90 seconds without refresh. Presence records are in memory
+only and become unknown after a daemon restart. No credentials, endpoints, or cursor values
+are shared.
 
-Read member IDs from the existing authenticated bus registry and reuse the daemon's
-last-successful-hello record for optional `lastSeenAt`. Do not create a second roster, add a
-heartbeat or expose tokens, endpoints, cursor values, or the wildcard observer identity.
-The HTTP view is intersected with the caller's existing outbound allowlist.
-
-**Registered** means the identity exists. **Last seen** means a successful authenticated
-connection on behalf of that identity, possibly from its gateway. No recorded timestamp
-means unknown, and this field does not claim live or human presence. Removing a peer
-removes it from the directory, even if a last-seen record remains.
+The role's worker should report roughly every 30 seconds with `node botbus.ts heartbeat`, the
+native client's `heartbeat()` method, or `POST /v1/heartbeat` with no body. It reports only as
+its authenticated identity. Start or stop reporting with the actual worker; do not use a
+standalone gateway check to keep an otherwise stopped role looking healthy. The old
+last-hello files remain for operator diagnostics and are not used as heartbeats.
 
 ## Rollout and acceptance
 
-1. Member status uses no new persistent state. Tests cover filtering, removed or unknown peers,
-   and members that have never connected.
+1. Member status uses no new persistent state. Tests cover auth, isolation, expiry, renewal,
+   and unknown state after a restart.
 2. Message status tests verify stored → explicit ACK, retrieval and reply without ACK, repeat
    ACKs, write-failure recovery, restart persistence, legacy unknown status, and denied lookups.
 3. Keep application features such as notifications, forwarding and scheduled jobs out of the

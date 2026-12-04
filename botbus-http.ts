@@ -152,6 +152,15 @@ export async function startHttpGateway(config: PeerConfig, httpToken: string,
     inFlight++;
     try {
       if (req.method === "GET" && req.url === "/v1/inbox") return reply(res, 200, await inbox());
+      if (req.method === "POST" && req.url === "/v1/heartbeat") {
+        req.resume();
+        if (req.headers["transfer-encoding"] || (req.headers["content-length"] ?? "0") !== "0") {
+          throw new RequestError(400, "A heartbeat has no request body");
+        }
+        const bus = await connect();
+        try { return reply(res, 200, { lastHeartbeatAt: await bus.heartbeat(BUS_TIMEOUT) }); }
+        finally { bus.close(); }
+      }
       if (req.method === "GET" && req.url === "/v1/members") {
         const bus = await connect();
         try {

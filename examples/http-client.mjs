@@ -8,12 +8,12 @@ export function createBotBusClient(origin, token, extraHeaders = {}) {
   }
   if (!token) throw new Error("A BotBus HTTP bearer token is required");
 
-  async function request(path, payload) {
+  async function request(path, payload, method = payload === undefined ? "GET" : "POST") {
     const headers = new Headers(extraHeaders);
     headers.set("authorization", `Bearer ${token}`);
     if (payload !== undefined) headers.set("content-type", "application/json");
     const response = await fetch(new URL(path, base), {
-      method: payload === undefined ? "GET" : "POST",
+      method,
       headers, redirect: "error", signal: AbortSignal.timeout(15_000),
       body: payload === undefined ? undefined : JSON.stringify(payload),
     });
@@ -27,6 +27,7 @@ export function createBotBusClient(origin, token, extraHeaders = {}) {
   return {
     inbox: () => request("/v1/inbox"),
     members: () => request("/v1/members"),
+    heartbeat: () => request("/v1/heartbeat", undefined, "POST"),
     status: (id) => request("/v1/status/" + encodeURIComponent(id)),
     send: (letter) => request("/v1/send", letter),
     ack: (receipt) => request("/v1/ack", { receipt }),

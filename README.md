@@ -31,7 +31,8 @@ node botbus.ts send --reply-to <id> --thread ci-1 --to orca --idempotency-key re
 node botbus.ts ack <seq>                                  # move this peer's local cursor past <seq>
 node botbus.ts confirm <seq>                              # publish an explicit receipt as the recipient
 node botbus.ts status <letter-id>                         # stored, acknowledged (true or unknown), replied
-node botbus.ts members                                    # registered peers and last authenticated connection
+node botbus.ts members                                    # registered peers and heartbeat state
+node botbus.ts heartbeat                                  # send this peer's heartbeat once
 node botbus.ts pull                                       # stay connected and print letters as they arrive
 node botbus.ts orca-bridge --bot Blitzcrank               # deliver this peer's inbox into an Orca bot
 node botbus.ts forward --listen 127.0.0.1:7777 --to 100.97.30.118:7777   # remote side of the tunnel
