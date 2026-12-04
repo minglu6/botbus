@@ -28,6 +28,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -689,6 +690,12 @@ export class BotBusKernel {
         await this.hello(message, socket, ctx);
         return;
       }
+      if (message.type === "members") {
+        if (peer === "*") throw new Error("The observer cannot query the member directory");
+        const members = await this.memberDirectory();
+        ctx.write({ type: "members", req: message.req, members });
+        return;
+      }
       await this.enqueue(() => {
         if (socket.destroyed) return;
         if (message!.type !== "send") throw new Error("Unknown request; send letters with type \"send\"");
@@ -734,6 +741,23 @@ export class BotBusKernel {
       live.buffered.length = 0;
       live.buffering = false;
     }
+  }
+
+  private async memberDirectory(): Promise<MemberStatus[]> {
+    const members: MemberStatus[] = [];
+    for (const id of [...this.tokenHashes.keys()].sort()) {
+      if (id === "*") continue;
+      let lastSeenAt: string | null = null;
+      try {
+        const record: unknown = JSON.parse(await readFile(lastHelloPath(this.baseDir, id), "utf8"));
+        if (isRecord(record) && typeof record.ts === "string" &&
+            new Date(record.ts).toISOString() === record.ts) lastSeenAt = record.ts;
+      } catch {
+        // Unavailable or malformed activity is unknown; membership comes only from the registry.
+      }
+      members.push({ id, lastSeenAt });
+    }
+    return members;
   }
 
   private recordLastHello(peer: string, after: string | null): void {
@@ -853,6 +877,11 @@ export class BotBusKernel {
 // 4. Client
 // =============================================================================
 
+export interface MemberStatus {
+  id: string;
+  lastSeenAt: string | null;
+}
+
 export interface BusClientOptions {
   token: string;
   /** Read the inbox after this seq (`null`: from the start), then live. Omit to only send. */
@@ -958,6 +987,21 @@ export class BotBusClient {
       return { status: reply.duplicate ? "duplicate" : "stored", letter: reply.letter as unknown as Letter };
     }
     return { status: "rejected", error: String(reply.error ?? "Bus refused the letter") };
+  }
+
+  public async members(timeoutMs = 5_000): Promise<MemberStatus[]> {
+    const req = `r${++this.nextReq}`;
+    const response = await this.request(req, { type: "members", req }, timeoutMs);
+    if (response.type !== "members" || !Array.isArray(response.members)) {
+      throw new Error(String(response.error ?? "Bus refused the member directory"));
+    }
+    return response.members.map((member: unknown) => {
+      if (!isRecord(member) || typeof member.id !== "string" || !SAFE_ID_RE.test(member.id) ||
+          (member.lastSeenAt !== null && typeof member.lastSeenAt !== "string")) {
+        throw new Error("Invalid member directory response");
+      }
+      return { id: member.id, lastSeenAt: member.lastSeenAt } as MemberStatus;
+    });
   }
 
   public close(): void {
@@ -1851,6 +1895,14 @@ async function cliPull(args: string[]): Promise<number> {
   return 0;
 }
 
+async function cliMembers(args: string[]): Promise<void> {
+  const { values } = parseCli(args, PEER_OPTIONS);
+  const { peer, endpoint, token } = resolvePeerConfig(values);
+  const client = await BotBusClient.connect(peer, endpoint, { token });
+  try { await writeStdout(`${JSON.stringify({ members: await client.members() })}\n`); }
+  finally { client.close(); }
+}
+
 async function cliAck(args: string[]): Promise<number> {
   const { values, positionals } = parseCli(args, {
     peer: { type: "string" }, "cursor-file": { type: "string" },
@@ -1963,6 +2015,7 @@ const USAGE = `Usage: node botbus.ts <command>
   send --to <peer> --thread T (--body TEXT | --body-file PATH|-) [--reply-to ID] [--idempotency-key K] [--ref URI]...
   pull [--once] [--no-advance] [--cursor-file PATH]
   ack <seq> [--cursor-file PATH]
+  members
   orca-bridge --bot <name> [--orca-bin PATH] [--orca-from HANDLE] [--once]
   forward --listen 127.0.0.1:PORT --to <tailnet-ip>:PORT [--socks5 HOST:PORT | --http-proxy HOST:PORT |
           --connect-cmd CMD | --tailscale PATH [--tailscale-socket PATH]]
@@ -2010,6 +2063,7 @@ async function main(): Promise<void> {
     case "send": process.exitCode = await cliSend(rest); return;
     case "pull": process.exitCode = await cliPull(rest); return;
     case "ack": process.exitCode = await cliAck(rest); return;
+    case "members": return cliMembers(rest);
     case "orca-bridge": process.exitCode = await cliOrcaBridge(rest); return;
     case "forward": process.exitCode = await cliForward(rest); return;
     case "help": case "--help": case "-h": console.log(USAGE); return;

@@ -1,7 +1,6 @@
 # Extension design
 
-**BotBus is a mailbox, not a general plugin host.** Message status and member status are
-planned as two built-in modules, enabled by default once implemented. They are ordinary
+**BotBus is a mailbox, not a general plugin host.** Member status is built in and enabled by default. Message status is planned as a second built-in. They are ordinary
 modules shipped with the bus, not dynamically loaded plugins. An external extension is a
 separately launched program with a peer identity. Its integration point is the [HTTP v1 contract](http-v1.md), not an import from
 the daemon. Extensions can use any language. The built-in [HTTP gateway](http-gateway.md) is the
@@ -65,14 +64,14 @@ does not configure them. The integration test runs the program as a separate pro
 real local gateway, checks that it sees only its own mailbox, and verifies that polling twice
 does not advance the checkpoint or reveal mail contents.
 
-## Planned built-ins (on by default)
+## Built-ins (on by default)
 
 Both modules expose facts the bus owns. Neither requires a new daemon, plugin manager,
 database, or user opt-in. They add to the existing protocol; they do not change the letter
 format or run code from letters. The gateway authenticates and projects the same view, not
 a second registry or copy of the status.
 
-### Message status
+### Message status (planned)
 
 - **Stored**: the letter is durably accepted into the existing log. A send retry with the same
   key resolves to the same letter and does not create another state transition.
@@ -100,6 +99,8 @@ migrating receipt reporting.
 
 ### Member status
 
+Use `node botbus.ts members` or `GET /v1/members`.
+
 Read member IDs from the existing authenticated bus registry and reuse the daemon's
 last-successful-hello record for optional `lastSeenAt`. Do not create a second roster, add a
 heartbeat or expose tokens, endpoints, cursor values, or the wildcard observer identity.
@@ -112,13 +113,13 @@ removes it from the directory, even if a last-seen record remains.
 
 ## Rollout and acceptance
 
-1. Implement member status first: no new persistent state. Verify filtering, removed/unknown
-   peers, and members that have never connected.
+1. Member status uses no new persistent state. Tests cover filtering, removed or unknown peers,
+   and members that have never connected.
 2. Implement message status second: verify stored → explicit ACK, retrieval without ACK,
    reply without ACK, retries, restart persistence, legacy unknown status and unauthorized lookups.
 3. Keep application features such as notifications, forwarding and scheduled jobs out of the
    bus process. The inbox probe is the first external example; a notification adapter can follow
    after the built-ins. Add shared external packaging only after two real extensions show a need.
 
-The current design PR adds this plan and an external probe. It does not yet implement the
-two built-ins or alter existing gateway routes.
+The member directory and external probe require no new configuration. The sender-visible
+message status is not yet implemented.

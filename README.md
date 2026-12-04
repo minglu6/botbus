@@ -29,6 +29,7 @@ node botbus.ts send --to muse --thread ci-1 --body "check CI" --idempotency-key 
 node botbus.ts pull --once --no-advance                   # inbox as JSONL on stdout; the cursor stays
 node botbus.ts send --reply-to <id> --thread ci-1 --to orca --idempotency-key reply-<id> --body-file - < result.md
 node botbus.ts ack <seq>                                  # move this peer's cursor past <seq>
+node botbus.ts members                                    # registered peers and last authenticated connection
 node botbus.ts pull                                       # stay connected and print letters as they arrive
 node botbus.ts orca-bridge --bot Blitzcrank               # deliver this peer's inbox into an Orca bot
 node botbus.ts forward --listen 127.0.0.1:7777 --to 100.97.30.118:7777   # remote side of the tunnel
@@ -59,8 +60,8 @@ internet. To connect another client, use the [HTTP v1 contract](docs/http-v1.md)
 ## Extensions
 
 See the [extension design](docs/extensions.md) for the out-of-process peer model
-and the one-shot inbox probe. The design keeps message and member status built in,
-while BotBus does not load or execute external plugins.
+and the one-shot inbox probe. The member directory is built in, and sender-visible ACKs are planned.
+BotBus does not load or execute external plugins.
 
 ## Orca bridge
 

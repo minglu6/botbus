@@ -152,6 +152,13 @@ export async function startHttpGateway(config: PeerConfig, httpToken: string,
     inFlight++;
     try {
       if (req.method === "GET" && req.url === "/v1/inbox") return reply(res, 200, await inbox());
+      if (req.method === "GET" && req.url === "/v1/members") {
+        const bus = await connect();
+        try {
+          const members = (await bus.members(BUS_TIMEOUT)).filter(({ id }) => recipients.has(id));
+          return reply(res, 200, { members });
+        } finally { bus.close(); }
+      }
       if (req.method === "POST" && req.url === "/v1/ack") {
         const v = await jsonBody(req);
         if (Object.keys(v).length !== 1) throw new RequestError(400, "Expected only a receipt");

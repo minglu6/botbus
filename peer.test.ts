@@ -589,3 +589,18 @@ test("serve refuses a world-readable data directory, peers.json, or token file",
   assert.equal(looseToken.code, 1);
   assert.match(looseToken.stderr, /Token file .*chmod 600/);
 });
+
+test("CLI members reports the authenticated registry without exposing credentials", posixOnly, async (t) => {
+  const f = await fixture(t);
+  const out = await run(["members"], {
+    BOTBUS_PEER: "muse", BOTBUS_ENDPOINT: f.tcp, BOTBUS_TOKEN_FILE: f.tokenFile,
+  });
+  assert.equal(out.code, 0, out.stderr);
+  const seen = JSON.parse(out.stdout).members;
+  assert.deepEqual(seen, [
+    { id: "human", lastSeenAt: null }, { id: "jarvis", lastSeenAt: null },
+    { id: "muse", lastSeenAt: seen[2].lastSeenAt }, { id: "orca", lastSeenAt: null },
+  ]);
+  assert.equal(new Date(seen[2].lastSeenAt).toISOString(), seen[2].lastSeenAt);
+  assert.equal(out.stderr, "");
+});

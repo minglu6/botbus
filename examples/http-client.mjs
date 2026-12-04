@@ -26,6 +26,7 @@ export function createBotBusClient(origin, token, extraHeaders = {}) {
 
   return {
     inbox: () => request("/v1/inbox"),
+    members: () => request("/v1/members"),
     send: (letter) => request("/v1/send", letter),
     ack: (receipt) => request("/v1/ack", { receipt }),
   };
