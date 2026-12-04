@@ -85,6 +85,7 @@ export const MAX_BODY_BYTES = 1024 * 1024;
 export const MAX_REFS = 32;
 export const MAX_REF_BYTES = 2 * 1024;
 export const MAX_THREAD_FILES = 4096;
+const MAX_SNAPSHOT_LETTERS = 100;
 /** After a timed-out `orca` child is sent SIGTERM, wait this long then SIGKILL. */
 export const ORCA_SIGKILL_AFTER_MS = 2_000;
 export const LAST_HELLO_DIR = "last-hello";
@@ -206,6 +207,9 @@ export interface MessageStatus {
 
 export class MailStore {
   public readonly threadsDir: string;
+  private readonly archiveDir: string;
+  private readonly activeThreads = new Set<string>();
+  private readonly archivedThreads = new Set<string>();
   private readonly threads = new Map<string, Letter[]>();
   private readonly byId = new Map<string, Letter>();
   private readonly ordered: Letter[] = [];
@@ -219,25 +223,38 @@ export class MailStore {
 
   constructor(baseDir: string) {
     this.threadsDir = join(baseDir, "threads");
+    this.archiveDir = join(baseDir, "archive");
     this.receiptPath = join(baseDir, "acks.jsonl");
     mkdirSync(this.threadsDir, { recursive: true, mode: 0o700 });
     const loaded: Letter[] = [];
     const withdrawals: Letter[] = [];
-    let threadFiles = 0;
-    for (const entry of readdirSync(this.threadsDir).sort()) {
-      if (!entry.endsWith(".jsonl")) continue;
-      threadFiles += 1;
-      if (threadFiles > MAX_THREAD_FILES) {
-        throw new Error(`More than ${MAX_THREAD_FILES} thread files in ${this.threadsDir}`);
+    for (const [dir, archived] of [[this.threadsDir, false], [this.archiveDir, true]] as const) {
+      let entries: string[];
+      try {
+        if (archived) assertPrivateDir(dir, "Archive");
+        entries = readdirSync(dir).sort();
+      } catch (error) {
+        if (archived && (error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw error;
       }
-      const thread = entry.slice(0, -".jsonl".length);
-      for (const line of readFileSync(join(this.threadsDir, entry), "utf8").split("\n")) {
-        if (!line.trim()) continue;
-        const letter = parseStoredLetter(line);
-        if (letter.thread !== thread) throw new Error(`A letter in ${entry} names thread ${letter.thread}`);
-        loaded.push(letter);
-        // A v1 withdrawal: the recipient's `done` carrying the bus stamp `meta.withdrawal.target`.
-        if (isRecord(letter.meta?.withdrawal) && (JSON.parse(line) as { op?: unknown }).op === "done") withdrawals.push(letter);
+      for (const entry of entries) {
+        if (!entry.endsWith(".jsonl")) continue;
+        const thread = entry.slice(0, -".jsonl".length);
+        if (this.activeThreads.has(thread) || this.archivedThreads.has(thread)) {
+          throw new Error(`Thread "${thread}" exists in both the active store and archive`);
+        }
+        (archived ? this.archivedThreads : this.activeThreads).add(thread);
+        if (this.activeThreads.size > MAX_THREAD_FILES) {
+          throw new Error(`More than ${MAX_THREAD_FILES} thread files in ${this.threadsDir}`);
+        }
+        for (const line of readFileSync(join(dir, entry), "utf8").split("\n")) {
+          if (!line.trim()) continue;
+          const letter = parseStoredLetter(line);
+          if (letter.thread !== thread) throw new Error(`A letter in ${entry} names thread ${letter.thread}`);
+          loaded.push(letter);
+          // A v1 withdrawal: the recipient's done carrying the bus stamp.
+          if (isRecord(letter.meta?.withdrawal) && (JSON.parse(line) as { op?: unknown }).op === "done") withdrawals.push(letter);
+        }
       }
     }
     loaded.sort((a, b) => a.seq - b.seq);
@@ -275,6 +292,33 @@ export class MailStore {
         }
       } catch { /* ignore an incomplete record */ }
     }
+    for (const thread of this.archivedThreads) this.assertArchivable(thread);
+  }
+
+  private assertArchivable(thread: string): void {
+    if (this.readThread(thread).some(letter => !this.withdrawn.has(letter.id) && !this.confirmed.has(letter.id))) {
+      throw new Error(`Thread "${thread}" still has letters without recorded recipient confirmation`);
+    }
+  }
+
+  /** Operator-only move under the writer lock. Never edits letters, IDs or cursors. */
+  public moveThread(thread: string, restore: boolean): void {
+    if (!SAFE_ID_RE.test(thread)) throw new Error("Unsafe thread name");
+    const source = restore ? this.archivedThreads : this.activeThreads;
+    const target = restore ? this.activeThreads : this.archivedThreads;
+    if (!source.has(thread)) throw new Error(restore ? "Archived thread not found" : "Active thread not found");
+    if (restore) {
+      if (this.activeThreads.size >= MAX_THREAD_FILES) throw new Error("Active thread limit reached");
+    } else {
+      this.assertArchivable(thread);
+      mkdirSync(this.archiveDir, { recursive: true, mode: 0o700 });
+      assertPrivateDir(this.archiveDir, "Archive");
+    }
+    const filename = `${thread}.jsonl`;
+    renameSync(join(restore ? this.archiveDir : this.threadsDir, filename),
+      join(restore ? this.threadsDir : this.archiveDir, filename));
+    source.delete(thread);
+    target.add(thread);
   }
 
   private appendStatus(letter: Letter, progress?: MessageProgress): void {
@@ -301,7 +345,8 @@ export class MailStore {
 
   public reportProgress(peer: string, id: string, input: ProgressInput): MessageProgress | null {
     const letter = this.byId.get(id);
-    if (!letter || letter.to !== peer || peer === "*" || this.withdrawn.has(id)) return null;
+    if (!letter || letter.to !== peer || peer === "*" || this.withdrawn.has(id) ||
+        this.archivedThreads.has(letter.thread)) return null;
     const progress = { ...input, updatedAt: new Date().toISOString() };
     this.appendStatus(letter, progress);
     this.progress.set(id, progress);
@@ -329,7 +374,7 @@ export class MailStore {
 
   public get latest(): number { return this.ordered.length; }
 
-  public get threadCount(): number { return this.threads.size; }
+  public get threadCount(): number { return this.activeThreads.size; }
 
   public get(id: string): Letter | undefined { return this.byId.get(id); }
 
@@ -339,7 +384,8 @@ export class MailStore {
   public append(letter: Omit<Letter, "seq">): Letter {
     if (this.writeFailure) throw this.writeFailure;
     if (!SAFE_ID_RE.test(letter.thread)) throw new Error("Unsafe thread name");
-    if (!this.threads.has(letter.thread) && this.threads.size >= MAX_THREAD_FILES) {
+    if (this.archivedThreads.has(letter.thread)) throw new Error("Thread is archived; start a new thread");
+    if (!this.activeThreads.has(letter.thread) && this.activeThreads.size >= MAX_THREAD_FILES) {
       throw new Error(`The bus already holds ${MAX_THREAD_FILES} thread files; archive old threads before starting a new one`);
     }
     const stored: Letter = { ...letter, seq: this.ordered.length + 1 };
@@ -351,19 +397,31 @@ export class MailStore {
       this.writeFailure = new Error("Store write failed; inspect the log and restart the bus", { cause });
       throw this.writeFailure;
     }
+    this.activeThreads.add(stored.thread);
     this.index(stored);
     return stored;
   }
 
   /**
    * Letters after `cursor` in commit order: those to `peer`, or all of them for the observer `*`.
-   * Letters withdrawn under botbus v1 are left out.
+   * Archived threads and letters withdrawn under botbus v1 are left out.
    */
   public after(cursor: string | null, peer: string): Letter[] {
+    return this.inboxPage(cursor, peer).inbox;
+  }
+
+  public inboxPage(cursor: string | null, peer: string, limit?: number): { inbox: Letter[]; hasMore: boolean } {
     const offset = cursorNumber(cursor);
     if (offset > this.ordered.length) throw new Error("Cursor is ahead of this store; use null to read from the start");
-    return this.ordered.slice(offset)
-      .filter((letter) => (peer === "*" || letter.to === peer) && !this.withdrawn.has(letter.id));
+    const inbox: Letter[] = [];
+    for (let i = offset; i < this.ordered.length; i++) {
+      const letter = this.ordered[i];
+      if ((peer !== "*" && letter.to !== peer) || this.withdrawn.has(letter.id) ||
+          this.archivedThreads.has(letter.thread)) continue;
+      if (limit !== undefined && inbox.length === limit) return { inbox, hasMore: true };
+      inbox.push(letter);
+    }
+    return { inbox, hasMore: false };
   }
 }
 
@@ -576,6 +634,14 @@ export class BotBusKernel {
       await this.close();
       throw error;
     }
+  }
+
+  public async moveThreadOffline(thread: string, restore = false): Promise<void> {
+    if (this.lockHeld || this.closing) throw new Error("Stop the writer before moving threads");
+    assertPrivateDir(this.baseDir);
+    await this.acquireLock();
+    try { new MailStore(this.baseDir).moveThread(thread, restore); }
+    finally { await this.close(); }
   }
 
   public close(): Promise<void> {
@@ -901,8 +967,8 @@ export class BotBusKernel {
   }
 
   /**
-   * Authenticates outside the enqueue. With `after`, snapshots the inbox and registers the socket
-   * under the enqueue, then writes the inbox after the lock is released.
+   * With after, snapshots the inbox in the queue. Without replayLimit, also registers live delivery.
+   * Frames are written after the lock is released.
    */
   private async hello(
     message: Record<string, unknown>,
@@ -912,20 +978,29 @@ export class BotBusKernel {
     const id = this.authenticate(message);
     const wantInbox = "after" in message;
     const after = message.after;
+    const snapshotOnly = "replayLimit" in message;
+    const limit = message.replayLimit;
     if (wantInbox && after !== null && typeof after !== "string") throw new Error("Invalid cursor");
+    if (snapshotOnly && (!wantInbox || typeof limit !== "number" ||
+        !Number.isInteger(limit) || limit < 1 || limit > MAX_SNAPSHOT_LETTERS)) {
+      throw new Error("Invalid replayLimit; use 1-100 with an inbox cursor");
+    }
+    const live = wantInbox && !snapshotOnly;
     const snapshot = await this.enqueue(() => {
       if (socket.destroyed) return undefined;
-      const inbox = wantInbox ? this.store.after(after as string | null, id) : [];
-      const latest = String(this.store.latest);
-      if (wantInbox) this.addLiveListener(id, socket, true);
+      const page = wantInbox
+        ? this.store.inboxPage(after as string | null, id, snapshotOnly ? limit as number : undefined)
+        : { inbox: [], hasMore: false };
+      if (live) this.addLiveListener(id, socket, true);
       this.recordLastHello(id, wantInbox ? (after as string | null) : null);
-      return { inbox, latest, replayed: inbox.length };
+      return { ...page, latest: String(this.store.latest) };
     });
     if (!snapshot || socket.destroyed) return;
     ctx.setPeer(id);
     for (const letter of snapshot.inbox) ctx.write({ type: "letter", letter });
-    ctx.write({ type: "ready", latest: snapshot.latest, replayed: snapshot.replayed, confirms: true });
-    if (wantInbox) await this.enqueue(() => this.releaseLiveBuffer(id, socket));
+    ctx.write({ type: "ready", latest: snapshot.latest, replayed: snapshot.inbox.length, confirms: true,
+      ...(snapshotOnly ? { hasMore: snapshot.hasMore } : {}) });
+    if (live) await this.enqueue(() => this.releaseLiveBuffer(id, socket));
   }
 
   /** Validates and stores one letter from an authenticated sender. Runs serially with every other write. */
@@ -1018,6 +1093,8 @@ export interface BusClientOptions {
   token: string;
   /** Read the inbox after this seq (`null`: from the start), then live. Omit to only send. */
   after?: string | null;
+  /** With after, replay at most this many letters without subscribing to live delivery. */
+  replayLimit?: number;
   /** Subscribe before hello so a caller can consume replay without buffering it in this client. */
   onLetter?: (letter: Letter) => void;
   timeoutMs?: number;
@@ -1031,6 +1108,7 @@ export class BotBusClient {
   public supportsConfirm = false;
   /** How many inbox letters the bus replayed before `ready`; they are first in `onLetter`. */
   public replayed = 0;
+  public replayHasMore = false;
   private readonly socket: Socket;
   private readonly handlers = new Set<(letter: Letter) => void>();
   private pending: Letter[] = [];
@@ -1074,10 +1152,12 @@ export class BotBusClient {
     try {
       const hello: Record<string, unknown> = { type: "hello", peer, token };
       if (options.after !== undefined) hello.after = options.after;
+      if (options.replayLimit !== undefined) hello.replayLimit = options.replayLimit;
       const ready = await client.request("hello", hello, timeoutMs);
       if (ready.type !== "ready") throw new Error(String(ready.error ?? "Bus refused the connection"));
       client.latest = String(ready.latest);
       client.replayed = Number(ready.replayed) || 0;
+      client.replayHasMore = ready.hasMore === true;
       client.supportsConfirm = ready.confirms === true;
       return client;
     } catch (error) {
@@ -2220,6 +2300,8 @@ async function runSelfTest(): Promise<void> {
 const USAGE = `Usage: node botbus.ts <command>
   selftest
   serve [dataDir] [peers.json] [--tcp 127.0.0.1:PORT]... [--max-thread-letters N]
+  archive-thread <thread> [--data-dir PATH]  # offline; all deliverable letters must be ACKed
+  restore-thread <thread> [--data-dir PATH]  # offline; return an archived thread to the active store
   send --to <peer> --thread T (--body TEXT | --body-file PATH|-) [--reply-to ID] [--idempotency-key K] [--ref URI]...
   pull [--once] [--no-advance] [--cursor-file PATH]
   ack <seq> [--cursor-file PATH]
@@ -2233,6 +2315,17 @@ const USAGE = `Usage: node botbus.ts <command>
           --connect-cmd CMD | --tailscale PATH [--tailscale-socket PATH]]
 Peer commands read BOTBUS_PEER (or --peer), BOTBUS_ENDPOINT (or --endpoint; default: the Unix socket
 in BOTBUS_HOME), and BOTBUS_TOKEN or BOTBUS_TOKEN_FILE (or --token-file). Tokens are never arguments.`;
+
+async function cliMoveThread(args: string[], restore: boolean): Promise<void> {
+  const { values, positionals } = parseCli(args, { "data-dir": { type: "string" } }, true);
+  if (positionals.length !== 1) throw new Error("Specify exactly one thread ID");
+  // Offline operator command opens no listener and needs no live peer credentials.
+  const bus = new BotBusKernel({
+    baseDir: resolve(values["data-dir"] ?? botbusHome()), peerTokens: { maintenance: randomBytes(32).toString("hex") },
+  });
+  await bus.moveThreadOffline(positionals[0], restore);
+  console.log(JSON.stringify({ thread: positionals[0], status: restore ? "restored" : "archived" }));
+}
 
 async function cliServe(args: string[]): Promise<void> {
   const { values, positionals } = parseCli(args, {
@@ -2274,6 +2367,8 @@ async function main(): Promise<void> {
   switch (cmd) {
     case "selftest": return runSelfTest();
     case "serve": return cliServe(rest);
+    case "archive-thread": return cliMoveThread(rest, false);
+    case "restore-thread": return cliMoveThread(rest, true);
     case "send": process.exitCode = await cliSend(rest); return;
     case "pull": process.exitCode = await cliPull(rest); return;
     case "ack": process.exitCode = await cliAck(rest); return;

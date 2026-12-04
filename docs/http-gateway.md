@@ -41,8 +41,10 @@ cursor. Rotating the Bus token invalidates outstanding receipts; fetch the inbox
 ## API
 
 This gateway is the reference implementation of the [BotBus HTTP v1 contract](http-v1.md).
-It serves a small peer mailbox, not a bulk broker: paging bounds the HTTP response, but the
-native bus still replays the backlog to the local gateway on each fetch.
+It requests a snapshot of at most ten pending letters from the bus, without subscribing to live
+arrivals. The bus reports whether another page is pending. Against an older daemon the gateway
+still bounds the HTTP response, but that daemon sends the full replay locally until upgraded.
+Native clients that do not request a replay limit keep their existing replay-and-live behavior.
 
 ## Remote access
 
