@@ -623,3 +623,19 @@ test("CLI confirm and status are explicit and do not replace the local ack comma
   const after = await run(["status", msg.id], sender);
   assert.deepEqual(JSON.parse(after.stdout), { id: msg.id, stored: true, acknowledged: true, replied: false });
 });
+
+test("CLI progress reports a note with optional percent without moving its cursor", posixOnly, async (t) => {
+  const f = await fixture(t);
+  const sender = { BOTBUS_HOME: f.baseDir, BOTBUS_PEER: "orca", BOTBUS_TOKEN_FILE: f.peersFile };
+  const recipient = { ...sender, BOTBUS_PEER: "muse" };
+  const msg = await f.post("orca", { to: "muse", thread: "cli-progress", body: "example" });
+  const report = await run(["progress", msg.id, "--note", "Checking output", "--percent", "42"], recipient);
+  assert.equal(report.code, 0, report.stderr);
+  const { progress } = JSON.parse(report.stdout);
+  assert.equal(progress.note, "Checking output");
+  assert.equal(progress.percent, 42);
+  assert.equal(readCursorFile(join(f.baseDir, "cursors", "muse.cursor")), null);
+  const status = await run(["status", msg.id], sender);
+  assert.equal(status.code, 0, status.stderr);
+  assert.deepEqual(JSON.parse(status.stdout), { id: msg.id, stored: true, acknowledged: null, replied: false, progress });
+});

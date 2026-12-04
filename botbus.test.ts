@@ -683,3 +683,33 @@ test("message status is participant-only, resolves replies independently, and su
   const again = await f.connect(bus, "human");
   assert.equal((await again.messageStatus(second.id))?.acknowledged, true);
 });
+
+test("optional progress comes from the recipient and the latest report survives restart", async (t) => {
+  const f = fixture(t);
+  let bus = await f.start();
+  const msg = await stored(bus, "human", letter({ to: "muse", thread: "long-work" }));
+  const from = await f.connect(bus, "human");
+  const to = await f.connect(bus, "muse");
+  const unrelated = await f.connect(bus, "orca");
+  const observer = await f.connect(bus, "*");
+  assert.equal((await from.messageStatus(msg.id))?.progress, undefined);
+  assert.equal(await from.reportProgress(msg.id, { note: "sender cannot report" }), null);
+  assert.equal(await unrelated.reportProgress(msg.id, { note: "unrelated peer" }), null);
+  assert.equal(await observer.reportProgress(msg.id, { note: "observer" }), null);
+  await assert.rejects(to.reportProgress(msg.id, { note: "  " }), /needs a note/);
+  await assert.rejects(to.reportProgress(msg.id, { note: "汉".repeat(350) }), /1024 bytes/);
+  const first = await to.reportProgress(msg.id, { note: "Started", percent: 0 });
+  assert.equal(first?.percent, 0);
+  const latest = await to.reportProgress(msg.id, { note: "  Still verifying  " });
+  assert.equal(latest?.note, "Still verifying");
+  assert.equal(latest?.percent, undefined);
+  assert.equal(await unrelated.messageStatus(msg.id), null);
+  assert.deepEqual(await from.messageStatus(msg.id), {
+    id: msg.id, stored: true, acknowledged: null, replied: false, progress: latest,
+  });
+  await bus.close();
+  bus = await f.start();
+  const restarted = await f.connect(bus, "human");
+  assert.deepEqual((await restarted.messageStatus(msg.id))?.progress, latest);
+  assert.equal((await restarted.messageStatus(msg.id))?.acknowledged, null);
+});

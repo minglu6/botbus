@@ -5,11 +5,13 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { BotBusKernel, defaultEndpoint, readCursorFile, type SendInput } from "./botbus.ts";
 import { startHttpGateway } from "./botbus-http.ts";
 import { createBotBusClient } from "./examples/http-client.mjs";
+import { startProgressReporter } from "./examples/extensions/progress-reporter.mjs";
 
 const token = () => randomBytes(32).toString("hex");
 
@@ -261,4 +263,62 @@ test("HTTP ACK publishes status before advancing; legacy cursors and failures do
   assert.equal((await sender.status(second.id)).acknowledged, null);
   assert.equal(readCursorFile(cursor), String(first.seq));
   assert.deepEqual((await to.request("/v1/inbox")).body.letters.map((x: { id: string }) => x.id), [second.id]);
+});
+
+test("HTTP progress is optional, scoped to the recipient, and separate from ACK", async (t) => {
+  const f = await fixture(t);
+  const senderToken = token(), recipientToken = token();
+  const senderGateway = await f.launch("orca", senderToken, ["muse"]);
+  const recipientGateway = await f.launch("muse", recipientToken, ["orca"]);
+  const sender = createBotBusClient(`http://127.0.0.1:${senderGateway.port}`, senderToken);
+  const recipient = createBotBusClient(`http://127.0.0.1:${recipientGateway.port}`, recipientToken);
+  const msg = await sender.send({ to: "muse", thread: "progress", body: "long", key: "long" });
+  const payload = { note: "Verification", percent: 50 };
+  const route = "/v1/status/" + msg.id + "/progress";
+  assert.equal((await recipientGateway.request(route, payload, "")).status, 401);
+  assert.equal((await recipientGateway.request(route, { ...payload, from: "orca" })).status, 400);
+  assert.equal((await recipientGateway.request(route, { ...payload, percent: 101 })).status, 400);
+  await assert.rejects(sender.reportProgress(msg.id, payload), { status: 404 });
+  assert.equal((await sender.status(msg.id)).progress, undefined);
+  const { progress } = await recipient.reportProgress(msg.id, payload);
+  assert.deepEqual(progress, { ...payload, updatedAt: progress.updatedAt });
+  assert.equal(new Date(progress.updatedAt).toISOString(), progress.updatedAt);
+  assert.deepEqual(await sender.status(msg.id), {
+    id: msg.id, stored: true, acknowledged: null, replied: false, progress,
+  });
+  const [letter] = (await recipient.inbox()).letters;
+  await recipient.ack(letter.receipt);
+  assert.deepEqual(await sender.status(msg.id), {
+    id: msg.id, stored: true, acknowledged: true, replied: false, progress,
+  });
+});
+
+test("worker progress reporter starts immediately, retries with current facts, and stops", async () => {
+  const calls: { id: string; note: string }[] = [];
+  let observed!: () => void;
+  const second = new Promise<void>(resolve => { observed = resolve; });
+  let note = "Started";
+  const reporter = startProgressReporter({
+    async reportProgress(id: string, update: { note: string }) {
+      calls.push({ id, note: update.note });
+      if (calls.length === 1) {
+        note = "Verifying";
+        throw new Error("Temporary failure");
+      }
+      observed();
+    },
+  }, "letter-1", () => ({ note }), { intervalMs: 5 });
+  assert.deepEqual(calls, [{ id: "letter-1", note: "Started" }]);
+  const timeout = new AbortController();
+  try {
+    await Promise.race([second, delay(2_000, undefined, { signal: timeout.signal }).then(() => {
+      throw new Error("Progress reporter did not retry");
+    })]);
+  } finally {
+    timeout.abort();
+    await reporter.stop();
+  }
+  assert.equal(reporter.lastError, null);
+  await delay(20);
+  assert.deepEqual(calls, [{ id: "letter-1", note: "Started" }, { id: "letter-1", note: "Verifying" }]);
 });

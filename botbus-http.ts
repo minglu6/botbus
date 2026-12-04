@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   acquirePidLock, advanceCursorFile, assertPrivateDir, assertSecretFile, BotBusClient,
-  readCursorFile, resolvePeerConfig, type Letter, type PeerConfig, type SendInput,
+  parseProgressInput, readCursorFile, resolvePeerConfig, type Letter, type PeerConfig, type SendInput,
 } from "./botbus.ts";
 
 const SEND_FIELDS = new Set(["to", "thread", "body", "key", "replyTo"]);
@@ -174,6 +174,19 @@ export async function startHttpGateway(config: PeerConfig, httpToken: string,
         try {
           const status = await bus.messageStatus(statusId, BUS_TIMEOUT);
           return status ? reply(res, 200, status) : reply(res, 404, { error: "Not found" });
+        } finally { bus.close(); }
+      }
+      const progressId = req.method === "POST" ? req.url?.match(/^\/v1\/status\/([a-zA-Z0-9_.-]{1,128})\/progress$/)?.[1] : undefined;
+      if (progressId) {
+        const body = await jsonBody(req);
+        const input = parseProgressInput(body);
+        if (!input || Object.keys(body).some(key => key !== "note" && key !== "percent")) {
+          throw new RequestError(400, "Expected a note up to 1024 bytes and optional integer percent from 0 to 100");
+        }
+        const bus = await connect();
+        try {
+          const progress = await bus.reportProgress(progressId, input, BUS_TIMEOUT);
+          return progress ? reply(res, 200, { progress }) : reply(res, 404, { error: "Not found" });
         } finally { bus.close(); }
       }
       if (req.method === "POST" && req.url === "/v1/ack") {

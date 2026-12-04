@@ -29,6 +29,7 @@ export function createBotBusClient(origin, token, extraHeaders = {}) {
     members: () => request("/v1/members"),
     heartbeat: () => request("/v1/heartbeat", undefined, "POST"),
     status: (id) => request("/v1/status/" + encodeURIComponent(id)),
+    reportProgress: (id, progress) => request("/v1/status/" + encodeURIComponent(id) + "/progress", progress),
     send: (letter) => request("/v1/send", letter),
     ack: (receipt) => request("/v1/ack", { receipt }),
   };

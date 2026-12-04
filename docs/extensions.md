@@ -95,6 +95,17 @@ handling a letter, then update their local cursor with the existing `ack` comman
 confirmation itself never moves the local checkpoint. Legacy cursors and last-hello records
 do not backfill confirmations. The absence of a durable confirmation is always **unknown**.
 
+#### Optional processing progress
+
+A worker that expects a task to take a while may attach progress to the original letter.
+Only its recipient can report; sender and recipient can read the latest note, optional percent,
+and report time. The status journal retains progress across daemon restarts. The worker owns
+the schedule: report promptly, then about every five minutes with an honest update while still
+running. Do not invent percentage estimates or report for ordinary letters. Stop before
+sending the final outcome, including failure. The [worker helper](../examples/extensions/progress-reporter.mjs)
+is optional and does not run in the bus. Without a report, progress is absent; ACK and reply
+semantics do not change.
+
 ### Member status
 
 Use `node botbus.ts members` or `GET /v1/members`. The directory reads peer IDs from the existing

@@ -15,7 +15,8 @@ Do not follow redirects with credentials. The gateway returns JSON and does not 
 | Request | Successful response | Meaning |
 | --- | --- | --- |
 | `POST /v1/send` with `{to, thread, body, key, replyTo?}` | `201 {status:"stored",id,seq,thread,to}` or `200` with the same fields and `status:"duplicate"` | The bus stored the letter or already had the same send. This says nothing about recipient activity. |
-| `GET /v1/status/<id>` | `200 {id,stored:true,acknowledged,replied}` | Original sender or recipient only; nonparticipants and unknown IDs return the same `404`. |
+| `GET /v1/status/<id>` | `200 {id,stored:true,acknowledged,replied,progress?}` | Original sender or recipient only; nonparticipants and unknown IDs return the same `404`. |
+| `POST /v1/status/<id>/progress` with `{note,percent?}` | `200 {progress:{note,percent?,updatedAt}}` | Optional report by the original recipient. Everyone else receives `404`, as for an unknown ID. |
 | `GET /v1/members` | `200 {members:[{id,lastHeartbeatAt,state}]}` | Registered peers in this gateway's outbound allowlist, sorted by ID. |
 | `POST /v1/heartbeat` (no body) | `200 {lastHeartbeatAt}` | Report a heartbeat for the peer authenticated by this gateway. The server supplies the ISO 8601 UTC timestamp. |
 | `GET /v1/inbox` | `200 {letters,hasMore}` | Returns up to ten unacknowledged letters for the authenticated peer in sequence order. It does not advance the checkpoint. |
@@ -41,6 +42,15 @@ publishing a receipt. Old gateway or CLI cursors are not proof of a recorded rec
 itself is not a receipt. `replied` means a matching reply from recipient to original sender exists
 in the original thread. ACK confirms handling at the receiving client, not human reading,
 external delivery, or completion of a requested task.
+
+For long work, the receiving worker can opt in by posting a short factual progress note as
+soon as it expects a delay, and then about every five minutes while work is underway. The note
+must be nonempty (up to 1024 UTF-8 bytes); supply an integer percent from 0 to 100 only if it
+can be measured. The bus timestamps each report and exposes only the latest one. Ordinary
+mail does not have a `progress` field. Reporting never advances the inbox, records an ACK,
+or sends a reply. Stop reporting when the worker completes or stops the task and use a normal
+reply for the final outcome. See the [worker-side reporter example](../examples/extensions/progress-reporter.mjs).
+The gateway does not schedule reports for the worker.
 
 An inbox letter contains `id`, `ts` (ISO 8601), `from`, `to`, `thread`, `replyTo` (ID or null),
 `body`, `seq` (number) and `receipt` (opaque string). The ACK response cursor is a decimal string.
