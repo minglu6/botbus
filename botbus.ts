@@ -397,6 +397,7 @@ export interface BusServerOptions {
   peerTokens: Readonly<Record<string, string>>;
   /** A thread takes at most this many letters (default 30); then new letters are refused. */
   maxThreadLetters?: number;
+  heartbeatTtlMs?: number;
   /** Operator notices, such as clearing a stale lock (default: stderr). */
   log?: (message: string) => void;
 }
@@ -490,6 +491,7 @@ export class BotBusKernel {
   /** Every endpoint this kernel listens on; `endpoint` is the first. */
   public readonly endpoints: string[];
   public readonly maxThreadLetters: number;
+  private readonly heartbeatTtlMs: number;
   private readonly baseDir: string;
   private readonly lockPath: string;
   private readonly log: (message: string) => void;
@@ -515,6 +517,10 @@ export class BotBusKernel {
     if (new Set(this.endpoints).size !== this.endpoints.length) throw new Error("Duplicate bus endpoint");
     for (const endpoint of this.endpoints) if (endpoint.startsWith("tcp://")) tcpAddress(endpoint);
     this.maxThreadLetters = opts.maxThreadLetters ?? DEFAULT_MAX_THREAD_LETTERS;
+    this.heartbeatTtlMs = opts.heartbeatTtlMs ?? HEARTBEAT_TTL_MS;
+    if (!Number.isSafeInteger(this.heartbeatTtlMs) || this.heartbeatTtlMs < 1) {
+      throw new Error("BOTBUS_HEARTBEAT_TTL_MS must be a positive integer");
+    }
     if (!Number.isSafeInteger(this.maxThreadLetters) || this.maxThreadLetters < 1) {
       throw new Error("The thread limit must be a positive integer");
     }
@@ -880,7 +886,7 @@ export class BotBusKernel {
       return {
         id,
         lastHeartbeatAt: beat?.at ?? null,
-        state: !beat ? "unknown" : now - beat.monotonic < HEARTBEAT_TTL_MS ? "active" : "stale",
+        state: !beat ? "unknown" : now - beat.monotonic < this.heartbeatTtlMs ? "active" : "stale",
       };
     });
   }
@@ -2250,7 +2256,9 @@ async function cliServe(args: string[]): Promise<void> {
   const limit = values["max-thread-letters"];
   if (limit !== undefined && !/^[1-9][0-9]{0,8}$/.test(limit)) throw new Error("--max-thread-letters must be a positive integer");
   const extraEndpoints = (values.tcp ?? []).map((address) => `tcp://${address.replace(/^tcp:\/\//, "")}`);
-  const bus = new BotBusKernel({ baseDir, peerTokens, extraEndpoints, maxThreadLetters: limit ? Number(limit) : undefined });
+  const ttl = process.env.BOTBUS_HEARTBEAT_TTL_MS;
+  const bus = new BotBusKernel({ baseDir, peerTokens, extraEndpoints, maxThreadLetters: limit ? Number(limit) : undefined,
+    heartbeatTtlMs: ttl === undefined ? undefined : Number(ttl) });
   await bus.start();
   console.log(`botbus listening on ${bus.endpoints.join(", ")} (letters: ${join(baseDir, "threads")}; ` +
     `latest seq ${bus.store.latest}; at most ${bus.maxThreadLetters} letters per thread)`);

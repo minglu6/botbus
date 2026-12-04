@@ -12,7 +12,7 @@ import {
   type Letter, type SendInput,
 } from "./botbus.ts";
 
-function fixture(t: TestContext, maxThreadLetters?: number) {
+function fixture(t: TestContext, maxThreadLetters?: number, heartbeatTtlMs?: number) {
   const baseDir = mkdtempSync(join(tmpdir(), "bb-"));
   const peerTokens: Record<string, string> = {};
   for (const peer of ["human", "orca", "muse", "jarvis", "*"]) peerTokens[peer] = randomBytes(32).toString("hex");
@@ -24,7 +24,7 @@ function fixture(t: TestContext, maxThreadLetters?: number) {
   return {
     baseDir, peerTokens,
     async start() {
-      const bus = new BotBusKernel({ baseDir, peerTokens, maxThreadLetters });
+      const bus = new BotBusKernel({ baseDir, peerTokens, maxThreadLetters, heartbeatTtlMs });
       kernels.push(bus);
       await bus.start();
       return bus;
@@ -617,8 +617,9 @@ test("unauthenticated sockets are dropped after UNAUTH_TIMEOUT_MS", { timeout: 1
   assert.ok(elapsed < UNAUTH_TIMEOUT_MS + 2000, `closed too slowly (${elapsed}ms)`);
 });
 
-test("explicit heartbeat expires and never uses successful connection logs", async (t) => {
-  const f = fixture(t);
+test("explicit heartbeat honors the configured timeout and ignores successful connection logs", async (t) => {
+  const ttl = HEARTBEAT_TTL_MS * 2;
+  const f = fixture(t, undefined, ttl);
   let now = 1_000;
   t.mock.method(performance, "now", () => now);
   let bus = await f.start();
@@ -633,7 +634,7 @@ test("explicit heartbeat expires and never uses successful connection logs", asy
   const ts = await muse.heartbeat();
   assert.equal(new Date(ts).toISOString(), ts);
   assert.deepEqual((await human.members())[2], { id: "muse", state: "active", lastHeartbeatAt: ts });
-  now += HEARTBEAT_TTL_MS - 1;
+  now += ttl - 1;
   assert.equal((await human.members())[2].state, "active");
   now++;
   assert.deepEqual((await human.members())[2], { id: "muse", state: "stale", lastHeartbeatAt: ts });

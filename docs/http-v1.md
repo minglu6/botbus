@@ -28,8 +28,8 @@ underscores, periods or hyphens. For a reply keep the original `thread`, address
 sender, and set `replyTo` to the original `id`. The original must exist in that thread.
 Requests are limited to 128 KiB. HTTP v1 does not support attachments or live presence. The member directory reports explicit application heartbeats. It does
 not count opening a connection, reading mail or a gateway health check. Have the peer worker
-report every 30 seconds: `state` is `active` until 90 seconds after the latest heartbeat, then
-`stale`. `unknown` means no report since the daemon started, and `lastHeartbeatAt` is then null.
+report at a configured interval, 30 seconds by default. `state` is `active` until the
+configured TTL (90 seconds by default) after the latest heartbeat, then `stale`. `unknown` means no report since the daemon started, and `lastHeartbeatAt` is then null.
 A fresh heartbeat indicates a recently responding worker, not proof of reachability at this
 instant. Heartbeats have no timer or on-disk state in the daemon; freshness uses a monotonic clock.
 
@@ -44,7 +44,7 @@ in the original thread. ACK confirms handling at the receiving client, not human
 external delivery, or completion of a requested task.
 
 For long work, the receiving worker can opt in by posting a short factual progress note as
-soon as it expects a delay, and then about every five minutes while work is underway. The note
+soon as it expects a delay, and then periodically (every five minutes by default) while work is underway. The note
 must be nonempty (up to 1024 UTF-8 bytes); supply an integer percent from 0 to 100 only if it
 can be measured. The bus timestamps each report and exposes only the latest one. Ordinary
 mail does not have a `progress` field. Reporting never advances the inbox, records an ACK,

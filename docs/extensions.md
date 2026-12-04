@@ -111,15 +111,29 @@ semantics do not change.
 Use `node botbus.ts members` or `GET /v1/members`. The directory reads peer IDs from the existing
 registry and, for HTTP, intersects them with the caller's outbound allowlist. Membership and
 liveness are separate: a registered peer starts as `unknown`, becomes `active` after an explicit
-heartbeat, and becomes `stale` after 90 seconds without refresh. Presence records are in memory
+heartbeat, and becomes `stale` after the configured TTL without a refresh (90 seconds by default). Presence records are in memory
 only and become unknown after a daemon restart. No credentials, endpoints, or cursor values
 are shared.
 
-The role's worker should report roughly every 30 seconds with `node botbus.ts heartbeat`, the
+The role's worker should report at the configured interval (30 seconds by default) with `node botbus.ts heartbeat`, the
 native client's `heartbeat()` method, or `POST /v1/heartbeat` with no body. It reports only as
 its authenticated identity. Start or stop reporting with the actual worker; do not use a
 standalone gateway check to keep an otherwise stopped role looking healthy. The old
 last-hello files remain for operator diagnostics and are not used as heartbeats.
+
+## Timing configuration
+
+| Parameter | Where | Default |
+| --- | --- | --- |
+| `BOTBUS_PROGRESS_INTERVAL_MS` | Receiving worker's optional progress reporter | `300000` (5 min) |
+| `BOTBUS_HEARTBEAT_INTERVAL_MS` | Running worker's [heartbeat reporter](../examples/extensions/heartbeat-reporter.mjs) | `30000` (30 s) |
+| `BOTBUS_HEARTBEAT_TTL_MS` | Bus daemon, not the gateway | `90000` (90 s) |
+
+All values are positive integer milliseconds. Each worker helper accepts an explicit
+`intervalMs` option that overrides its environment variable. Keep the daemon's heartbeat
+TTL comfortably above the slowest worker interval (about three times is a useful default).
+The commands and HTTP routes are single reports; nothing is scheduled unless a worker chooses
+to start its reporter.
 
 ## Rollout and acceptance
 

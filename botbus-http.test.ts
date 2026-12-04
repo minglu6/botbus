@@ -11,6 +11,7 @@ import { promisify } from "node:util";
 import { BotBusKernel, defaultEndpoint, readCursorFile, type SendInput } from "./botbus.ts";
 import { startHttpGateway } from "./botbus-http.ts";
 import { createBotBusClient } from "./examples/http-client.mjs";
+import { startHeartbeatReporter } from "./examples/extensions/heartbeat-reporter.mjs";
 import { startProgressReporter } from "./examples/extensions/progress-reporter.mjs";
 
 const token = () => randomBytes(32).toString("hex");
@@ -321,4 +322,36 @@ test("worker progress reporter starts immediately, retries with current facts, a
   assert.equal(reporter.lastError, null);
   await delay(20);
   assert.deepEqual(calls, [{ id: "letter-1", note: "Started" }, { id: "letter-1", note: "Verifying" }]);
+});
+
+test("progress and heartbeat intervals are independent configurable worker parameters", async () => {
+  const previous = {
+    progress: process.env.BOTBUS_PROGRESS_INTERVAL_MS,
+    heartbeat: process.env.BOTBUS_HEARTBEAT_INTERVAL_MS,
+  };
+  process.env.BOTBUS_PROGRESS_INTERVAL_MS = "invalid";
+  process.env.BOTBUS_HEARTBEAT_INTERVAL_MS = "0";
+  const worker = {
+    async heartbeat() {},
+    async reportProgress() {},
+  };
+  try {
+    assert.throws(() => startProgressReporter(worker, "test", () => ({ note: "Test" })),
+      /BOTBUS_PROGRESS_INTERVAL_MS/);
+    assert.throws(() => startHeartbeatReporter(worker), /BOTBUS_HEARTBEAT_INTERVAL_MS/);
+    const progress = startProgressReporter(worker, "test", () => ({ note: "Test" }), { intervalMs: 17 });
+    const heartbeat = startHeartbeatReporter(worker, { intervalMs: 23 });
+    await Promise.all([progress.stop(), heartbeat.stop()]);
+    process.env.BOTBUS_PROGRESS_INTERVAL_MS = "17";
+    process.env.BOTBUS_HEARTBEAT_INTERVAL_MS = "23";
+    await Promise.all([
+      startProgressReporter(worker, "test", () => ({ note: "Test" })).stop(),
+      startHeartbeatReporter(worker).stop(),
+    ]);
+  } finally {
+    if (previous.progress === undefined) delete process.env.BOTBUS_PROGRESS_INTERVAL_MS;
+    else process.env.BOTBUS_PROGRESS_INTERVAL_MS = previous.progress;
+    if (previous.heartbeat === undefined) delete process.env.BOTBUS_HEARTBEAT_INTERVAL_MS;
+    else process.env.BOTBUS_HEARTBEAT_INTERVAL_MS = previous.heartbeat;
+  }
 });
