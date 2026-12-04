@@ -714,3 +714,69 @@ test("optional progress comes from the recipient and the latest report survives 
   assert.deepEqual((await restarted.messageStatus(msg.id))?.progress, latest);
   assert.equal((await restarted.messageStatus(msg.id))?.acknowledged, null);
 });
+
+test("snapshot replay bounds frames at the daemon and doesn't subscribe to live arrivals", async (t) => {
+  const f = fixture(t);
+  const bus = await f.start();
+  const letters: Letter[] = [];
+  for (let n = 0; n < 5; n++) {
+    await stored(bus, "human", { to: "orca", thread: "other", body: "sequence gap" });
+    letters.push(await stored(bus, "human", { to: "muse", thread: "page", body: "message " + n }));
+  }
+  const frames: Letter[] = [];
+  const options = { token: f.peerTokens.muse, replayLimit: 2 };
+  const first = await BotBusClient.connect("muse", bus.endpoint, { ...options, after: null, onLetter: x => frames.push(x) });
+  t.after(() => first.close());
+  assert.equal(first.replayed, 2);
+  assert.equal(first.replayHasMore, true);
+  assert.deepEqual(frames.map(x => x.seq), letters.slice(0, 2).map(x => x.seq));
+  letters.push(await stored(bus, "human", { to: "muse", thread: "page", body: "new after snapshot" }));
+  await first.members(); // A response on the same socket orders any preceding frames.
+  assert.equal(frames.length, 2);
+
+  const tail = await BotBusClient.connect("muse", bus.endpoint, {
+    ...options, after: String(letters[3].seq), onLetter: x => frames.push(x),
+  });
+  t.after(() => tail.close());
+  assert.equal(tail.replayed, 2);
+  assert.equal(tail.replayHasMore, false);
+  assert.deepEqual(frames.slice(2).map(x => x.seq), letters.slice(4).map(x => x.seq));
+  await assert.rejects(BotBusClient.connect("muse", bus.endpoint, { ...options, replayLimit: 101, after: null }), /replayLimit/);
+  await assert.rejects(BotBusClient.connect("muse", bus.endpoint, options), /replayLimit/);
+});
+
+test("archiving refuses unconfirmed mail and preserves sequence, status, and idempotency across restarts", async (t) => {
+  const f = fixture(t);
+  let bus = await f.start();
+  const oldInput = { to: "muse", thread: "old", body: "archive me", key: "original" };
+  const old = await stored(bus, "human", oldInput);
+  const pending = await stored(bus, "human", { to: "muse", thread: "pending", body: "keep" });
+  const recipient = await f.connect(bus, "muse");
+  assert.equal(await recipient.confirm(String(old.seq)), true);
+  const dir = f.baseDir;
+  const operator = () => new BotBusKernel({ baseDir: dir, peerTokens: f.peerTokens });
+  await assert.rejects(operator().moveThreadOffline("old"), /Another botbus writer/);
+  await bus.close();
+  await assert.rejects(operator().moveThreadOffline("pending"), /without recorded recipient confirmation/);
+  await operator().moveThreadOffline("old");
+  assert.equal(existsSync(join(dir, "threads", "old.jsonl")), false);
+  assert.equal(existsSync(join(dir, "archive", "old.jsonl")), true);
+
+  bus = await f.start();
+  assert.equal(bus.store.threadCount, 1);
+  assert.equal(bus.store.latest, pending.seq);
+  assert.equal(bus.store.get(old.id)?.seq, old.seq);
+  assert.deepEqual(bus.store.after(null, "muse").map(x => x.id), [pending.id]);
+  assert.deepEqual(bus.store.after(String(old.seq), "muse").map(x => x.id), [pending.id]);
+  assert.equal(bus.store.messageStatus("human", old.id)?.acknowledged, true);
+  assert.equal((await bus.post("human", oldInput)).status, "duplicate");
+  assert.equal((await bus.post("human", { ...oldInput, key: "another" })).status, "rejected");
+  const fresh = await stored(bus, "human", { to: "muse", thread: "fresh", body: "new" });
+  assert.equal(fresh.seq, pending.seq + 1);
+  await bus.close();
+
+  await operator().moveThreadOffline("old", true);
+  bus = await f.start();
+  assert.equal(bus.store.threadCount, 3);
+  assert.deepEqual(bus.store.after(String(old.seq), "muse").map(x => x.id), [pending.id, fresh.id]);
+});

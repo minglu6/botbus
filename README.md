@@ -25,6 +25,9 @@ npm test
 node botbus.ts selftest                                   # prints SELFTEST_OK
 
 node botbus.ts serve ~/.botbus --tcp 127.0.0.1:7777       # Unix socket + loopback TCP; reads ~/.botbus/peers.json
+# Operator maintenance, while serve is stopped:
+node botbus.ts archive-thread ci-1                        # requires explicit confirmations for all deliverable letters
+node botbus.ts restore-thread ci-1                        # return a retained thread to the active store
 node botbus.ts send --to muse --thread ci-1 --body "check CI" --idempotency-key ci-1
 node botbus.ts pull --once --no-advance                   # inbox as JSONL on stdout; the cursor stays
 node botbus.ts send --reply-to <id> --thread ci-1 --to orca --idempotency-key reply-<id> --body-file - < result.md
@@ -91,7 +94,7 @@ The bus listens only on a Unix socket and on loopback TCP. A remote peer dials i
 
   Fields: `ts` (ISO-8601 UTC of that hello), `after` (the hello inbox cursor: a seq string, or `null` when the peer sent from the start or did not request an inbox). The file never contains a token. A health check reads this file; it must not send a probe letter. mac-mini forward/jarvis-bridge: [scripts/mac-mini-health.sh](scripts/mac-mini-health.sh) (port + bridge lock only).
 - **systemd.** User unit template: [contrib/systemd/botbus-serve.service](contrib/systemd/botbus-serve.service). Install with `cp contrib/systemd/botbus-serve.service ~/.config/systemd/user/` and `systemctl --user enable --now botbus-serve`. **Do not** unit-ize `orca-bridge`; it must run in an Orca terminal with `BOTBUS_TOKEN_FILE` and `--orca-bin /home/lightman/.config/orca/cli/bin/orca`.
-- **Logs.** Letters, explicit confirmations and optional progress reports are flushed on append and loaded at startup. Keep the private `acks.jsonl` status journal with the letter logs in backups. Logs are never rewritten, and archiving is manual.
+- **Logs.** Letters, explicit confirmations and optional progress reports are flushed on append and loaded at startup. Keep the private `acks.jsonl` status journal with the letter logs in backups. Logs are never rewritten. Use the offline archive command for fully confirmed threads; don't move or delete them outside the store. Archived copies stay under `archive/`, freeing active thread slots without changing sequence numbers. Keep that directory in backups. See [archiving and rollback](docs/storage.md).
 - **Upgrading from botbus v1.** v2 reads v1 frames as letters: `parent` becomes `replyTo` and `op` is ignored. Each frame keeps its `seq`, and its old `meta` (kind, hop, withdrawal, …) is shown as information only. A frame that v1 withdrew (a `done` from its recipient carrying `meta.withdrawal.target`) stays in the log but is never delivered again, from any cursor. New letters continue the numbering, so existing cursors stay valid.
 
 MIT

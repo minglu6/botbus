@@ -113,8 +113,9 @@ export async function startHttpGateway(config: PeerConfig, httpToken: string,
   const httpDigest = digest(httpToken);
   let inFlight = 0;
 
-  async function connect(after?: string | null, onLetter?: (letter: Letter) => void) {
-    return BotBusClient.connect(config.peer, config.endpoint, { token: config.token, timeoutMs: BUS_TIMEOUT, after, onLetter });
+  async function connect(after?: string | null, onLetter?: (letter: Letter) => void, replayLimit?: number) {
+    return BotBusClient.connect(config.peer, config.endpoint, { token: config.token, timeoutMs: BUS_TIMEOUT,
+      after, onLetter, replayLimit });
   }
 
   async function inbox() {
@@ -122,7 +123,7 @@ export async function startHttpGateway(config: PeerConfig, httpToken: string,
     const letters: Letter[] = [];
     const bus = await connect(after, (letter) => {
       if (letters.length < PAGE_SIZE) letters.push(letter);
-    });
+    }, PAGE_SIZE);
     try {
       // Only replayed letters form a page. Never checkpoint live arrivals after the snapshot.
       let preceding = after;
@@ -135,7 +136,7 @@ export async function startHttpGateway(config: PeerConfig, httpToken: string,
           replyTo: letter.replyTo, body: letter.body, seq: letter.seq, receipt,
         };
       });
-      return { letters: page, hasMore: bus.replayed > page.length };
+      return { letters: page, hasMore: bus.replayHasMore || bus.replayed > page.length };
     } finally { bus.close(); }
   }
 

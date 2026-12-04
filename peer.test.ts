@@ -639,3 +639,21 @@ test("CLI progress reports a note with optional percent without moving its curso
   assert.equal(status.code, 0, status.stderr);
   assert.deepEqual(JSON.parse(status.stdout), { id: msg.id, stored: true, acknowledged: null, replied: false, progress });
 });
+
+test("archive and restore operator commands use the offline writer lock", posixOnly, async (t) => {
+  const f = await fixture(t);
+  const sent = await f.post("orca", { to: "muse", thread: "archive-cli", body: "retain this letter" });
+  const env = { BOTBUS_HOME: f.baseDir };
+  assert.equal((await run(["archive-thread", "archive-cli"], env)).code, 1);
+  const confirm = await run(["confirm", String(sent.seq)], {
+    ...env, BOTBUS_PEER: "muse", BOTBUS_TOKEN_FILE: f.tokenFile,
+  });
+  assert.equal(confirm.code, 0, confirm.stderr);
+  await f.bus.close();
+  const archived = await run(["archive-thread", "archive-cli"], env);
+  assert.equal(archived.code, 0, archived.stderr);
+  assert.deepEqual(JSON.parse(archived.stdout), { thread: "archive-cli", status: "archived" });
+  const restored = await run(["restore-thread", "archive-cli"], env);
+  assert.equal(restored.code, 0, restored.stderr);
+  assert.deepEqual(JSON.parse(restored.stdout), { thread: "archive-cli", status: "restored" });
+});

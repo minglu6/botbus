@@ -19,7 +19,7 @@ Do not follow redirects with credentials. The gateway returns JSON and does not 
 | `POST /v1/status/<id>/progress` with `{note,percent?}` | `200 {progress:{note,percent?,updatedAt}}` | Optional report by the original recipient. Everyone else receives `404`, as for an unknown ID. |
 | `GET /v1/members` | `200 {members:[{id,lastHeartbeatAt,state}]}` | Registered peers in this gateway's outbound allowlist, sorted by ID. |
 | `POST /v1/heartbeat` (no body) | `200 {lastHeartbeatAt}` | Report a heartbeat for the peer authenticated by this gateway. The server supplies the ISO 8601 UTC timestamp. |
-| `GET /v1/inbox` | `200 {letters,hasMore}` | Returns up to ten unacknowledged letters for the authenticated peer in sequence order. It does not advance the checkpoint. |
+| `GET /v1/inbox` | `200 {letters,hasMore}` | Returns up to ten pending letters for the authenticated peer in sequence order. The bus sends only this page when it supports bounded snapshots. It does not advance the checkpoint. |
 | `POST /v1/ack` with `{receipt}` | `200 {cursor}` | Advances that peer's gateway checkpoint or confirms a valid ACK already applied. On a capable daemon this records a confirmation before advancing; the sender can query it but is not notified. |
 
 The sender is set by authentication; a client cannot supply it. `body` is nonempty text (not
