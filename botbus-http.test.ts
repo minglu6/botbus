@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -219,4 +219,39 @@ test("member directory intersects registry with caller's allowlist and leaks no 
     members: [{ id: "muse", lastSeenAt: directory.members[0].lastSeenAt }, { id: "orca", lastSeenAt: null }],
   });
   assert.equal(new Date(directory.members[0].lastSeenAt).toISOString(), directory.members[0].lastSeenAt);
+});
+
+test("HTTP ACK publishes status before advancing; legacy cursors and failures do not assert delivery", async (t) => {
+  const f = await fixture(t);
+  const fromToken = token(), toToken = token();
+  const from = await f.launch("orca", fromToken, ["muse"]);
+  const to = await f.launch("muse", toToken, ["orca"]);
+  const other = await f.launch("dot", token(), ["muse"]);
+  const sender = createBotBusClient(`http://127.0.0.1:${from.port}`, fromToken);
+  const old = await f.post("orca", { to: "muse", thread: "legacy", body: "old local cursor" });
+  const cursor = join(f.home, "muse-http.cursor");
+  writeFileSync(cursor, String(old.seq), { mode: 0o600 });
+  const first = await sender.send({ to: "muse", thread: "delivery", body: "hello", key: "hello" });
+  const second = await sender.send({ to: "muse", thread: "delivery", body: "another", key: "another" });
+  const [one, two] = (await to.request("/v1/inbox")).body.letters;
+  const firstStatus = { id: first.id, stored: true, acknowledged: null, replied: false };
+  assert.deepEqual(await sender.status(first.id), firstStatus);
+  assert.equal((await other.request("/v1/status/" + first.id)).status, 404);
+  assert.equal((await from.request("/v1/status/" + first.id, undefined, "")).status, 401);
+  assert.equal((await to.request("/v1/ack", { receipt: two.receipt })).status, 409);
+  const retries = await Promise.all([to.request("/v1/ack", { receipt: one.receipt }),
+    to.request("/v1/ack", { receipt: one.receipt })]);
+  assert.deepEqual(retries.map(x => x.status), [200, 200]);
+  assert.deepEqual(await sender.status(first.id), { ...firstStatus, acknowledged: true });
+  assert.equal((await sender.status(old.id)).acknowledged, null);
+  assert.equal(readCursorFile(cursor), String(first.seq));
+
+  // Prevent a new append without changing existing in-memory confirmations.
+  const journal = join(f.home, "acks.jsonl");
+  rmSync(journal);
+  mkdirSync(journal);
+  assert.equal((await to.request("/v1/ack", { receipt: two.receipt })).status, 503);
+  assert.equal((await sender.status(second.id)).acknowledged, null);
+  assert.equal(readCursorFile(cursor), String(first.seq));
+  assert.deepEqual((await to.request("/v1/inbox")).body.letters.map((x: { id: string }) => x.id), [second.id]);
 });

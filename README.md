@@ -28,7 +28,9 @@ node botbus.ts serve ~/.botbus --tcp 127.0.0.1:7777       # Unix socket + loopba
 node botbus.ts send --to muse --thread ci-1 --body "check CI" --idempotency-key ci-1
 node botbus.ts pull --once --no-advance                   # inbox as JSONL on stdout; the cursor stays
 node botbus.ts send --reply-to <id> --thread ci-1 --to orca --idempotency-key reply-<id> --body-file - < result.md
-node botbus.ts ack <seq>                                  # move this peer's cursor past <seq>
+node botbus.ts ack <seq>                                  # move this peer's local cursor past <seq>
+node botbus.ts confirm <seq>                              # publish an explicit receipt as the recipient
+node botbus.ts status <letter-id>                         # stored, acknowledged (true or unknown), replied
 node botbus.ts members                                    # registered peers and last authenticated connection
 node botbus.ts pull                                       # stay connected and print letters as they arrive
 node botbus.ts orca-bridge --bot Blitzcrank               # deliver this peer's inbox into an Orca bot
@@ -60,7 +62,7 @@ internet. To connect another client, use the [HTTP v1 contract](docs/http-v1.md)
 ## Extensions
 
 See the [extension design](docs/extensions.md) for the out-of-process peer model
-and the one-shot inbox probe. The member directory is built in, and sender-visible ACKs are planned.
+and the one-shot inbox probe. The member directory and sender-visible confirmations are built in.
 BotBus does not load or execute external plugins.
 
 ## Orca bridge
@@ -87,7 +89,7 @@ The bus listens only on a Unix socket and on loopback TCP. A remote peer dials i
 
   Fields: `ts` (ISO-8601 UTC of that hello), `after` (the hello inbox cursor: a seq string, or `null` when the peer sent from the start or did not request an inbox). The file never contains a token. A health check reads this file; it must not send a probe letter. mac-mini forward/jarvis-bridge: [scripts/mac-mini-health.sh](scripts/mac-mini-health.sh) (port + bridge lock only).
 - **systemd.** User unit template: [contrib/systemd/botbus-serve.service](contrib/systemd/botbus-serve.service). Install with `cp contrib/systemd/botbus-serve.service ~/.config/systemd/user/` and `systemctl --user enable --now botbus-serve`. **Do not** unit-ize `orca-bridge`; it must run in an Orca terminal with `BOTBUS_TOKEN_FILE` and `--orca-bin /home/lightman/.config/orca/cli/bin/orca`.
-- **Logs.** Each letter is flushed on append and the logs are loaded into memory at startup. Logs are never rewritten, and archiving is manual.
+- **Logs.** Letters and explicit confirmations are flushed on append and loaded at startup. Keep the private `acks.jsonl` with the letter logs in backups. Logs are never rewritten, and archiving is manual.
 - **Upgrading from botbus v1.** v2 reads v1 frames as letters: `parent` becomes `replyTo` and `op` is ignored. Each frame keeps its `seq`, and its old `meta` (kind, hop, withdrawal, …) is shown as information only. A frame that v1 withdrew (a `done` from its recipient carrying `meta.withdrawal.target`) stays in the log but is never delivered again, from any cursor. New letters continue the numbering, so existing cursors stay valid.
 
 MIT

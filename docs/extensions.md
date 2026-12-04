@@ -1,6 +1,6 @@
 # Extension design
 
-**BotBus is a mailbox, not a general plugin host.** Member status is built in and enabled by default. Message status is planned as a second built-in. They are ordinary
+**BotBus is a mailbox, not a general plugin host.** Member and message status are built in and enabled by default. They are ordinary
 modules shipped with the bus, not dynamically loaded plugins. An external extension is a
 separately launched program with a peer identity. Its integration point is the [HTTP v1 contract](http-v1.md), not an import from
 the daemon. Extensions can use any language. The built-in [HTTP gateway](http-gateway.md) is the
@@ -67,11 +67,11 @@ does not advance the checkpoint or reveal mail contents.
 ## Built-ins (on by default)
 
 Both modules expose facts the bus owns. Neither requires a new daemon, plugin manager,
-database, or user opt-in. They add to the existing protocol; they do not change the letter
+database service, or per-peer opt-in. They add to the existing protocol; they do not change the letter
 format or run code from letters. The gateway authenticates and projects the same view, not
 a second registry or copy of the status.
 
-### Message status (planned)
+### Message status
 
 - **Stored**: the letter is durably accepted into the existing log. A send retry with the same
   key resolves to the same letter and does not create another state transition.
@@ -83,19 +83,17 @@ a second registry or copy of the status.
   sender and recipient reverse the original letter and whose `replyTo` points to that letter.
   It does not imply that an ACK was recorded. Do not persist a duplicate reply flag.
 
-Use the existing log for stored and replied facts. For sender-visible ACK, add the smallest
-durable state needed to record genuine confirmations. Prefer an ordered per-peer checkpoint
-with an explicit coverage boundary if it can be kept authoritative for the reporting reader.
-Filter by recipient and the coverage boundary before treating a letter as acknowledged.
-Unmodified CLI or gateway-local cursors are not proof of a server-recorded ACK; show
-**confirmation unknown** when a reader has not been migrated or a letter predates coverage.
-Do not infer historical ACKs from the last-hello cursor. A browser reload, gateway restart,
-or resend must not fabricate a transition. No new status is returned before it can survive
-a daemon restart.
+Stored and replied facts come from the existing letter log. Explicit confirmations are appended
+once to the private bus-owned ACK log. Status is available only to the original sender and
+recipient; unauthorized queries are indistinguishable from missing letters. See
+[`GET /v1/status/<id>`](http-v1.md) or use `node botbus.ts status <letter-id>`.
 
-Only the letter sender and recipient can query its status; unauthorized lookups look like
-missing letters. Do not expose other inboxes. Keep legacy sends and pulls interoperable while
-migrating receipt reporting.
+The gateway records the ACK on the bus before it advances its local cursor. Retrying an ACK is
+safe; if the bus write fails the cursor stays put. A gateway connected to a legacy daemon can
+still use the local-only ACK. Direct CLI peers can publish `node botbus.ts confirm <seq>` after
+handling a letter, then update their local cursor with the existing `ack` command. The explicit
+confirmation itself never moves the local checkpoint. Legacy cursors and last-hello records
+do not backfill confirmations. The absence of a durable confirmation is always **unknown**.
 
 ### Member status
 
@@ -115,11 +113,11 @@ removes it from the directory, even if a last-seen record remains.
 
 1. Member status uses no new persistent state. Tests cover filtering, removed or unknown peers,
    and members that have never connected.
-2. Implement message status second: verify stored → explicit ACK, retrieval without ACK,
-   reply without ACK, retries, restart persistence, legacy unknown status and unauthorized lookups.
+2. Message status tests verify stored → explicit ACK, retrieval and reply without ACK, repeat
+   ACKs, write-failure recovery, restart persistence, legacy unknown status, and denied lookups.
 3. Keep application features such as notifications, forwarding and scheduled jobs out of the
    bus process. The inbox probe is the first external example; a notification adapter can follow
    after the built-ins. Add shared external packaging only after two real extensions show a need.
 
-The member directory and external probe require no new configuration. The sender-visible
-message status is not yet implemented.
+The member directory and status API need no new configuration. For rolling upgrades, update
+the bus and then the gateways; older clients can keep sending and receiving unchanged.

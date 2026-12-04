@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -642,4 +642,42 @@ test("member directory exposes registry and activity only, including after resta
     { id: "muse", lastSeenAt: ts },
     { id: "orca", lastSeenAt: null },
   ]);
+});
+
+test("message status is participant-only, resolves replies independently, and survives a torn ACK tail", async (t) => {
+  const f = fixture(t);
+  let bus = await f.start();
+  const first = await stored(bus, "human", letter({ to: "muse", thread: "status" }));
+  const second = await stored(bus, "human", letter({ to: "muse", thread: "status" }));
+  const sender = await f.connect(bus, "human");
+  const recipient = await f.connect(bus, "muse", null);
+  const unrelated = await f.connect(bus, "orca");
+  const observer = await f.connect(bus, "*");
+  const state = { id: first.id, stored: true, acknowledged: null, replied: false };
+  assert.equal(recipient.replayed, 2);
+  assert.deepEqual(await sender.messageStatus(first.id), state);
+  assert.equal(await unrelated.messageStatus(first.id), null);
+  assert.equal(await observer.messageStatus(first.id), null);
+  assert.equal(await sender.confirm(String(first.seq)), false);
+  assert.equal(await unrelated.confirm(String(first.seq)), false);
+  await stored(bus, "orca", letter({ to: "human", thread: first.thread, replyTo: first.id }));
+  assert.deepEqual(await sender.messageStatus(first.id), state);
+  await stored(bus, "muse", letter({ to: "human", thread: first.thread, replyTo: first.id }));
+  assert.deepEqual(await recipient.messageStatus(first.id), { ...state, replied: true });
+  assert.equal(await recipient.confirm(String(first.seq)), true);
+  assert.equal(await recipient.confirm(String(first.seq)), true);
+  const journal = join(f.baseDir, "acks.jsonl");
+  assert.equal(readFileSync(journal, "utf8").split("\n").filter(Boolean).length, 1);
+  await bus.close();
+  appendFileSync(journal, '["torn');
+  bus = await f.start();
+  const query = await f.connect(bus, "human");
+  const reader = await f.connect(bus, "muse");
+  assert.deepEqual(await query.messageStatus(first.id), { ...state, replied: true, acknowledged: true });
+  assert.equal((await query.messageStatus(second.id))?.acknowledged, null);
+  assert.equal(await reader.confirm(String(second.seq)), true);
+  await bus.close();
+  bus = await f.start();
+  const again = await f.connect(bus, "human");
+  assert.equal((await again.messageStatus(second.id))?.acknowledged, true);
 });
