@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { BotBusKernel, defaultEndpoint, readCursorFile, type SendInput } from "./botbus.ts";
 import { startHttpGateway } from "./botbus-http.ts";
 import { createBotBusClient } from "./examples/http-client.mjs";
@@ -170,4 +173,34 @@ test("HTTP v1 reference client onboards an arbitrary peer using configuration on
     [reply.id, peer, "orca", ping.thread, ping.id, "pong"]);
   await existing.ack(pong.receipt);
   assert.deepEqual(await existing.inbox(), { letters: [], hasMore: false });
+});
+
+test("out-of-process inbox probe reports only its page size and does not advance the cursor", async (t) => {
+  const peer = "inbox-probe";
+  const f = await fixture(t, { [peer]: token() });
+  const bearer = token();
+  const gateway = await f.launch(peer, bearer, ["orca"]);
+  const tokenFile = join(f.home, "probe-http.token");
+  const probe = fileURLToPath(new URL("./examples/extensions/inbox-probe.mjs", import.meta.url));
+  const run = () => promisify(execFile)(process.execPath, [probe], {
+    env: {
+      BOTBUS_HTTP_ORIGIN: `http://127.0.0.1:${gateway.port}`,
+      BOTBUS_HTTP_TOKEN_FILE: tokenFile,
+    },
+    timeout: 5_000,
+  });
+  await f.post("orca", { to: "other", thread: "different-peer", body: "not visible" });
+  await f.post("orca", { to: peer, thread: "probe-mail", body: "do not print this body" });
+  writeFileSync(tokenFile, bearer, { mode: 0o600 });
+  for (let n = 0; n < 2; n++) {
+    const { stdout, stderr } = await run();
+    assert.equal(stdout, '{"pageCount":1,"hasMore":false}\n');
+    assert.equal(stderr, "");
+  }
+  assert.equal(readCursorFile(join(f.home, `${peer}-http.cursor`)), null);
+
+  writeFileSync(tokenFile, token());
+  await assert.rejects(run(), (err: { code: number, stdout: string, stderr: string }) =>
+    err.code === 1 && err.stdout === "" && err.stderr === "Inbox probe failed (HTTP 401)\n");
+  assert.equal(readCursorFile(join(f.home, `${peer}-http.cursor`)), null);
 });

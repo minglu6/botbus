@@ -56,6 +56,11 @@ BotBus daemon and peer registry; it does not implement another mailbox or open t
 internet. To connect another client, use the [HTTP v1 contract](docs/http-v1.md) and
 [dependency-free client example](examples/http-client.mjs).
 
+## Extensions
+
+See the [extension design](docs/extensions.md) for the out-of-process peer model
+and the one-shot inbox probe. BotBus does not load or execute plugins.
+
 ## Orca bridge
 
 `orca-bridge --bot <name>` connects as `BOTBUS_PEER` (default `orca`) and stays connected. Each letter in that peer's inbox becomes an `orca orchestration send --to bot:<name> --type handoff`, which carries the letter and the exact reply command (`send --reply-to <id> --thread <t> --to <from>`).
