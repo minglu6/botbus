@@ -73,6 +73,8 @@ See the [extension design](docs/extensions.md) for the out-of-process peer model
 and the one-shot inbox probe. The member directory and sender-visible confirmations are built in.
 BotBus does not load or execute external plugins.
 
+The optional [email wake extension](docs/email-wake.md) can notify a worker that its inbox has pending mail.
+
 ## Orca bridge
 
 `orca-bridge --bot <name>` connects as `BOTBUS_PEER` (default `orca`) and stays connected. Each letter in that peer's inbox becomes an `orca orchestration send --to bot:<name> --type handoff`, which carries the letter and the exact reply command (`send --reply-to <id> --thread <t> --to <from>`).

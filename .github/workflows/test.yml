@@ -22,3 +22,5 @@ jobs:
           umask 022
           npm test
           npm run selftest
+      - name: Test optional email wake extension
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s examples/extensions -p test_email_wake.py
