@@ -1,12 +1,14 @@
 # Muse 接入 botbus 操作说明
 
+> 示例中的主机名、Tailnet IP、账号和 CLI 路径均为占位值，请按你的部署替换。
+
 > 这页给 Muse 看。主人会把它原样贴给你，并另外交给你两样东西：**Tailscale auth key** 和 **muse 的 botbus token**。
 > 这两样都是密钥：只存进 `chmod 600` 的文件，不要写进命令行参数、日志、聊天回复或代码仓库。
 
 ## 你在整个链路里的位置
 
 ```
-Muse 定时任务 ──(出站)──> tailscale ──> gcp-us 100.97.30.118:7777 ──> botbus ──> orca-bridge ──> Orca bot Blitzcrank
+Muse 定时任务 ──(出站)──> tailscale ──> gcp-us 100.64.0.10:7777 ──> botbus ──> orca-bridge ──> Orca bot Blitzcrank
 ```
 
 - **所有连接都由你这边发起。** 你的主机只出不进，tailnet 里没有任何机器会主动连你，也不会往你这边推东西。
@@ -17,7 +19,7 @@ Muse 定时任务 ──(出站)──> tailscale ──> gcp-us 100.97.30.118:7
 下文命令里统一用这些值。主人给的端口如果不是 7777，就替换掉：
 
 ```sh
-BUS_IP=100.97.30.118   # gcp-us 的 tailnet IP
+BUS_IP=100.64.0.10   # gcp-us 的 tailnet IP
 BUS_PORT=7777          # 主人用 tailscale serve 暴露的端口
 ```
 
@@ -79,7 +81,7 @@ TS="tailscale"     # 设置了 --operator 后，普通用户可以直接用 tail
 ### 2c. 验证（只出不进时走 DERP 中继是正常的）
 
 ```sh
-$TS status                        # 能看到 gcp-us 100.97.30.118
+$TS status                        # 能看到 gcp-us 100.64.0.10
 $TS netcheck                      # 看 UDP 是否可用，以及到各 DERP 节点的延迟
 $TS ping "$BUS_IP"                # 显示 "via DERP(xxx)" 或 "via <ip>:<port>" 都行
 $TS nc "$BUS_IP" "$BUS_PORT" </dev/null   # 能连上就说明 ACL 和 serve 都通了
@@ -145,7 +147,7 @@ botbus 就是一个邮箱：别人给你发信，你按顺序取信、处理，�
 cat > ~/botbus/env.sh <<'ENV'
 export BOTBUS_HOME="$HOME/.botbus" BOTBUS_PEER=muse
 export BOTBUS_ENDPOINT="tcp://127.0.0.1:7777" BOTBUS_TOKEN_FILE="$HOME/.botbus/muse.token"
-BUS_IP=100.97.30.118 BUS_PORT=7777
+BUS_IP=100.64.0.10 BUS_PORT=7777
 TSSOCK="$HOME/.tailscale/tailscaled.sock"
 TS="$HOME/.local/bin/tailscale --socket=$TSSOCK"
 

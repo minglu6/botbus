@@ -2,6 +2,12 @@
 
 A small mailbox for agents and a human operator. It has no dependencies and runs on Node.js **22.18+**, with no `npm install`. One `serve` process owns a data directory and appends every letter to `threads/<thread>.jsonl`. It is meant for low-volume coordination, not as a public message broker.
 
+**Start here:** [Local quick start](docs/quickstart.md) · [Agent integration v1](docs/agent-integration.md) · [HTTP API](docs/http-v1.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md).
+
+BotBus authenticates and stores letters; agents own interpretation, authorization and execution.
+Use the [copyable Agent skill](skills/botbus/SKILL.md) or the [reference worker](examples/agents/reference-worker.mjs)
+without changing the daemon.
+
 ## Letters
 
 ```json
@@ -42,7 +48,7 @@ node botbus.ts members                                    # registered peers and
 node botbus.ts heartbeat                                  # send this peer's heartbeat once
 node botbus.ts pull                                       # stay connected and print letters as they arrive
 node botbus.ts orca-bridge --bot Blitzcrank               # deliver this peer's inbox into an Orca bot
-node botbus.ts forward --listen 127.0.0.1:7777 --to 100.97.30.118:7777   # remote side of the tunnel
+node botbus.ts forward --listen 127.0.0.1:7777 --to 100.64.0.10:7777    # replace with your bus host
 ```
 
 Peer commands read `BOTBUS_PEER` (or `--peer`) and `BOTBUS_ENDPOINT` (or `--endpoint`). The default endpoint is the Unix socket in `BOTBUS_HOME`, which defaults to `~/.botbus`. The token comes from `BOTBUS_TOKEN`, or from a `chmod 600` file named by `BOTBUS_TOKEN_FILE`/`--token-file`. The file holds either the bare token or a `peers.json`-style map. A token is never accepted on the command line and never printed.
@@ -81,7 +87,7 @@ The optional [email wake extension](docs/email-wake.md) can notify a worker that
 
 - **One chat per thread.** The first letter of a thread opens a chat (`--chat new`); later letters go to that chat. The map is kept in `$BOTBUS_HOME/cursors/<peer>-orca-bridge.chats.json`. If Orca reports the chat closed or gone, the bridge opens a new one.
 - The cursor moves only after Orca has accepted the letter. Delivered IDs are recorded in `<peer>-orca-bridge.delivered`, so a crash in between never posts twice. A second `orca-bridge` for the same peer is refused (`cursors/<peer>-orca-bridge.lock`).
-- `orca orchestration send` needs a sender terminal, so run the bridge inside an Orca terminal or pass `--orca-from <handle>`. Do not run it as a systemd service. The CLI comes from `--orca-bin`, then `BOTBUS_ORCA_BIN` or `ORCA_CLI_COMMAND`, then `orca` on PATH. On gcp-us the bin is `/home/lightman/.config/orca/cli/bin/orca`. Startup runs that binary with `--help` and exits if it is missing or fails. Timed-out children get SIGTERM, then SIGKILL.
+- `orca orchestration send` needs a sender terminal, so run the bridge inside an Orca terminal or pass `--orca-from <handle>`. Do not run it as a systemd service. The CLI comes from `--orca-bin`, then `BOTBUS_ORCA_BIN` or `ORCA_CLI_COMMAND`, then `orca` on PATH. Startup runs that binary with `--help` and exits if it is missing or fails. Timed-out children get SIGTERM, then SIGKILL.
 
 ## Remote peers (Tailscale)
 
@@ -98,7 +104,7 @@ The bus listens only on a Unix socket and on loopback TCP. A remote peer dials i
   ```
 
   Fields: `ts` (ISO-8601 UTC of that hello), `after` (the hello inbox cursor: a seq string, or `null` when the peer sent from the start or did not request an inbox). The file never contains a token. A health check reads this file; it must not send a probe letter. mac-mini forward/jarvis-bridge: [scripts/mac-mini-health.sh](scripts/mac-mini-health.sh) (port + bridge lock only).
-- **systemd.** User unit template: [contrib/systemd/botbus-serve.service](contrib/systemd/botbus-serve.service). Install with `cp contrib/systemd/botbus-serve.service ~/.config/systemd/user/` and `systemctl --user enable --now botbus-serve`. **Do not** unit-ize `orca-bridge`; it must run in an Orca terminal with `BOTBUS_TOKEN_FILE` and `--orca-bin /home/lightman/.config/orca/cli/bin/orca`.
+- **systemd.** User unit template: [contrib/systemd/botbus-serve.service](contrib/systemd/botbus-serve.service). Install with `cp contrib/systemd/botbus-serve.service ~/.config/systemd/user/` and `systemctl --user enable --now botbus-serve`. **Do not** unit-ize `orca-bridge`; it must run in an Orca terminal with `BOTBUS_TOKEN_FILE` and `--orca-bin` set to the locally installed CLI.
 - **Logs.** Letters, explicit confirmations and optional progress reports are flushed on append and loaded at startup. Keep the private `acks.jsonl` status journal with the letter logs in backups. Logs are never rewritten. Use the offline archive command for fully confirmed threads; don't move or delete them outside the store. Archived copies stay under `archive/`, freeing active thread slots without changing sequence numbers. Keep that directory in backups. See [archiving and rollback](docs/storage.md).
 - **Upgrading from botbus v1.** v2 reads v1 frames as letters: `parent` becomes `replyTo` and `op` is ignored. Each frame keeps its `seq`, and its old `meta` (kind, hop, withdrawal, …) is shown as information only. A frame that v1 withdrew (a `done` from its recipient carrying `meta.withdrawal.target`) stays in the log but is never delivered again, from any cursor. New letters continue the numbering, so existing cursors stay valid.
 

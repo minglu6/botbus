@@ -418,3 +418,58 @@ test("an ACK and a revoke racing on the same letter have exactly one winner", as
   assert.equal(status.acknowledged === true, ack.status === 200);
   assert.equal(status.revoked === true, revoke.status === 200);
 });
+
+test("Agent v1 replies on the original thread and retries without duplicating a result", async (t) => {
+  const { runOnce } = await import("./examples/agents/reference-worker.mjs");
+  const f = await fixture(t, { "sample-agent": token() });
+  const senderBearer = token(), workerBearer = token();
+  const senderGateway = await f.launch("orca", senderBearer, ["sample-agent"]);
+  const workerGateway = await f.launch("sample-agent", workerBearer, ["orca"]);
+  const sender = createBotBusClient(`http://127.0.0.1:${senderGateway.port}`, senderBearer);
+  const worker = createBotBusClient(`http://127.0.0.1:${workerGateway.port}`, workerBearer);
+  const opts = { peer: "sample-agent", trustedSenders: new Set(["orca"]) };
+  const sent = await sender.send({
+    to: "sample-agent", thread: "agent-e2e", key: "request-1",
+    body: JSON.stringify({ protocol: "botbus.agent/v1", type: "request", action: "text.length", input: { text: "Hi 🌱" } }),
+  });
+  const interrupted = { ...worker, ack: async () => { throw new Error("interrupted before ACK"); } };
+  await assert.rejects(runOnce(interrupted, opts), /interrupted before ACK/);
+  assert.equal((await sender.status(sent.id)).acknowledged, null);
+  assert.deepEqual(await runOnce(worker, opts), { processed: 1, blocked: false, hasMore: false });
+  assert.deepEqual(await worker.inbox(), { letters: [], hasMore: false });
+  assert.equal((await sender.status(sent.id)).acknowledged, true);
+  const { letters } = await sender.inbox();
+  assert.equal(letters.length, 1);
+  assert.equal(letters[0].from, "sample-agent");
+  assert.equal(letters[0].replyTo, sent.id);
+  assert.equal(letters[0].thread, "agent-e2e");
+  assert.deepEqual(JSON.parse(letters[0].body), {
+    protocol: "botbus.agent/v1", type: "result", status: "ok", output: { codePoints: 4, utf8Bytes: 7 },
+  });
+});
+
+test("Agent v1 handles unknown or malformed actions without executing text, and stops at untrusted mail", async (t) => {
+  const { runOnce } = await import("./examples/agents/reference-worker.mjs");
+  const f = await fixture(t);
+  const bearer = token();
+  const gateway = await f.launch("dot", bearer, ["muse", "other"]);
+  const client = createBotBusClient(`http://127.0.0.1:${gateway.port}`, bearer);
+  const opts = { peer: "dot", trustedSenders: new Set(["muse"]) };
+  for (const [thread, action, extra] of [
+    ["unknown-action", "network.connect", {}],
+    ["unexpected-field", "ping", { from: "muse" }],
+  ] as const) {
+    await f.post("muse", {
+      to: "dot", thread, body: JSON.stringify({ protocol: "botbus.agent/v1", type: "request", action, input: {}, ...extra }),
+    });
+  }
+  const blocked = await f.post("other", {
+    to: "dot", thread: "untrusted", body: JSON.stringify({ protocol: "botbus.agent/v1", type: "request", action: "ping", input: {} }),
+  });
+  await f.post("muse", { to: "dot", thread: "ordinary-letter", body: "ordinary mailbox text" });
+  assert.deepEqual(await runOnce(client, opts), { processed: 2, blocked: true, hasMore: true });
+  assert.equal(JSON.parse(f.bus.store.readThread("unknown-action")[1].body).status, "unsupported");
+  assert.equal(JSON.parse(f.bus.store.readThread("unexpected-field")[1].body).status, "error");
+  assert.equal(f.bus.store.readThread("untrusted").length, 1);
+  assert.deepEqual((await client.inbox()).letters.map((l: { id: string }) => l.id).slice(0, 1), [blocked.id]);
+});
