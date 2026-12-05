@@ -780,3 +780,70 @@ test("archiving refuses unconfirmed mail and preserves sequence, status, and ide
   assert.equal(bus.store.threadCount, 3);
   assert.deepEqual(bus.store.after(String(old.seq), "muse").map(x => x.id), [pending.id, fresh.id]);
 });
+test("pending edits persist across restart and never rewrite the sequence or letter log", async (t) => {
+  const f = fixture(t);
+  let bus = await f.start();
+  const a = await stored(bus, "human", letter({ body: "first", key: "first" }));
+  const b = await stored(bus, "human", letter({ body: "second" }));
+  const c = await stored(bus, "orca", letter({ body: "other sender" }));
+  const cross = await stored(bus, "human", letter({ to: "jarvis", body: "other recipient" }));
+  const log = join(f.baseDir, "threads", "work.jsonl");
+  const original = readFileSync(log, "utf8");
+  const sender = await f.connect(bus, "human");
+  const recipient = await f.connect(bus, "muse");
+  assert.equal(await recipient.controlPending({ id: a.id }), "not_found");
+  assert.equal(await sender.controlPending({ letters: [{ id: a.id, rank: -2 }, { id: c.id, rank: -3 }] }), "not_found");
+  assert.equal(await sender.controlPending({ letters: [{ id: a.id, rank: -2 }, { id: cross.id, rank: -3 }] }), "mixed_recipients");
+  assert.equal((await sender.messageStatus(a.id))?.queueRank, undefined);
+  assert.equal(await sender.controlPending({ letters: [{ id: b.id, rank: -1 }] }), "ok");
+  assert.equal(await sender.controlPending({ id: a.id }), "ok");
+  assert.equal(await sender.controlPending({ id: a.id }), "ok");
+  assert.equal(await recipient.confirm(String(a.seq)), false);
+  assert.equal(readFileSync(log, "utf8"), original);
+  assert.equal((await sender.send(letter({ body: "first", key: "first" }))).status, "duplicate");
+  sender.close();
+  recipient.close();
+  await bus.close();
+
+  // A partial control record cannot apply part of a batch or undo a tombstone.
+  appendFileSync(join(f.baseDir, "acks.jsonl"), '\n["pending-order", [');
+  bus = await f.start();
+  assert.deepEqual(bus.store.after(null, "muse").map(l => l.id), [b.id, c.id]);
+  assert.deepEqual(bus.store.pendingPage(null, "muse", 1).inbox.map(l => l.id), [b.id]);
+  assert.equal(bus.store.pendingPage(null, "muse", 1).hasMore, true);
+  assert.equal(bus.store.messageStatus("human", a.id)?.revoked, true);
+  assert.equal(bus.store.messageStatus("muse", b.id)?.queueRank, -1);
+  const reader = await f.connect(bus, "muse");
+  assert.equal(await reader.confirm(String(b.seq)), true);
+  assert.equal(bus.store.revoke("human", b.id), "not_pending");
+  const replacement = await stored(bus, "human", letter({ body: "edited", key: "edited" }));
+  assert.ok(replacement.seq > cross.seq);
+  assert.notEqual(replacement.id, a.id);
+});
+
+test("native pending CLI reorders only pending mail and leaves the CLI cursor untouched", async (t) => {
+  const f = fixture(t);
+  const bus = await f.start();
+  const a = await stored(bus, "human", letter({ body: "first" }));
+  const b = await stored(bus, "human", letter({ body: "second" }));
+  const cli = (peer: string, args: string[]) => new Promise<string>((resolve, reject) => {
+    const p = spawn(process.execPath, ["botbus.ts", ...args], {
+      env: { ...process.env, BOTBUS_HOME: f.baseDir, BOTBUS_ENDPOINT: bus.endpoint,
+        BOTBUS_PEER: peer, BOTBUS_TOKEN: f.peerTokens[peer], BOTBUS_TOKEN_FILE: "" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "", err = "";
+    p.stdout.on("data", x => out += x);
+    p.stderr.on("data", x => err += x);
+    p.on("error", reject);
+    p.on("close", code => code === 0 ? resolve(out) : reject(new Error(err)));
+  });
+  assert.deepEqual(JSON.parse(await cli("human", ["reorder", b.id + "=-1"])), { reordered: true });
+  const page = JSON.parse(await cli("muse", ["pending", "--limit", "1"]));
+  assert.deepEqual(page.letters.map((l: Letter) => l.id), [b.id]);
+  assert.equal(page.hasMore, true);
+  await cli("muse", ["confirm", String(b.seq)]);
+  assert.deepEqual(JSON.parse(await cli("muse", ["pending"])).letters.map((l: Letter) => l.id), [a.id]);
+  assert.deepEqual(JSON.parse(await cli("human", ["revoke", a.id])), { revoked: true });
+  assert.equal(existsSync(join(f.baseDir, "cursors", "muse.cursor")), false);
+});

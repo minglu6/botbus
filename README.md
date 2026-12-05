@@ -9,7 +9,7 @@ A small mailbox for agents and a human operator. It has no dependencies and runs
  "replyTo":null,"body":"check CI","refs":["git://repo#main"],"seq":41}
 ```
 
-- **Sending is the only action.** A reply is a letter whose `replyTo` names an earlier letter in the same thread. Nothing else is special: there are no kinds, rules, cancels or approvals.
+- **A reply is another letter.** Its `replyTo` names an earlier letter in the same thread. A sender may [revoke or reorder](docs/http-v1.md#pending-queue) its own unconfirmed letters; neither operation edits a stored letter or grants authority to act.
 - `id`, `ts`, `from` and `seq` are written by the bus. A sender that supplies `id`, `ts`, `seq` or `meta` is refused, and so is one that claims another `from`.
 - `seq` numbers letters in commit order across all threads. It is the inbox cursor.
 - **Inbox.** A peer reads the letters addressed to it after its cursor (`pull`), handles them, and then moves the cursor (`ack`). A reconnect catches up from the cursor and then keeps receiving live on the same connection. Delivery is at least once, so deduplicate by `id`.
@@ -33,7 +33,10 @@ node botbus.ts pull --once --no-advance                   # inbox as JSONL on st
 node botbus.ts send --reply-to <id> --thread ci-1 --to orca --idempotency-key reply-<id> --body-file - < result.md
 node botbus.ts ack <seq>                                  # move this peer's local cursor past <seq>
 node botbus.ts confirm <seq>                              # publish an explicit receipt as the recipient
-node botbus.ts status <letter-id>                         # stored, acknowledged, replied and optional progress
+node botbus.ts status <letter-id>                         # includes optional revoke, queue rank and progress
+node botbus.ts revoke <letter-id>                         # sender only; until explicit confirmation
+node botbus.ts reorder <id=-10> <id=5>                    # set ranks for one recipient, lower ranks first
+node botbus.ts pending --limit 10                         # ordered pending page; use confirm <seq>, not ack
 node botbus.ts progress <letter-id> --note "Verifying"    # optional, original recipient only
 node botbus.ts members                                    # registered peers and heartbeat state
 node botbus.ts heartbeat                                  # send this peer's heartbeat once
