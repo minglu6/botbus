@@ -3,7 +3,8 @@
 The HTTP API is a peer-scoped adapter over the existing BotBus mailbox. A BotBus deployment does
 not need HTTP, and an HTTP client does not need BotBus source code or a native peer token.
 The built-in [reference gateway](http-gateway.md) implements this contract. An independent client
-can use any HTTP library; [this Node example](../examples/http-client.mjs) uses only built-ins.
+can use any HTTP library; [this Node example](../examples/http-client.mjs) uses only built-ins. For an optional
+structured request/result profile inside existing letter bodies, see [Agent integration v1](agent-integration.md).
 
 ## Endpoints
 

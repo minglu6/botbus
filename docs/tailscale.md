@@ -1,6 +1,8 @@
 # Tailscale 侧配置（主人操作）
 
-目标：云端 Muse（`tag:muse`）只能通过 tailnet，**主动**连到 gcp-us（`100.97.30.118`）上的**一个端口**。botbus 本身仍然只监听 loopback，由 `tailscale serve --tcp` 把这个端口转发给 tailnet。tailnet 里没有任何机器需要、也不允许连到 Muse。
+> 示例中的主机名、Tailnet IP、账号和 CLI 路径均为占位值，请按你的部署替换。
+
+目标：云端 Muse（`tag:muse`）只能通过 tailnet，**主动**连到 gcp-us（`100.64.0.10`）上的**一个端口**。botbus 本身仍然只监听 loopback，由 `tailscale serve --tcp` 把这个端口转发给 tailnet。tailnet 里没有任何机器需要、也不允许连到 Muse。
 
 下文以端口 `7777` 为例。如果换成别的端口，所有出现 7777 的地方都要一起改，也要同步告诉 Muse。
 
@@ -14,7 +16,7 @@
     "tag:muse": ["autogroup:admin"],
   },
   "hosts": {
-    "gcp-us": "100.97.30.118",
+    "gcp-us": "100.64.0.10",
   },
   "grants": [
     // Muse 只能访问 gcp-us 的 botbus 端口。
@@ -26,7 +28,7 @@
   ],
   "tests": [
     {"src": "tag:muse", "accept": ["gcp-us:7777"], "deny": ["gcp-us:22", "gcp-us:443", "gcp-us:7778"]},
-    {"src": "lightmanlu@", "deny": ["tag:muse:22"]},
+    {"src": "operator@example.com", "deny": ["tag:muse:22"]},
   ],
 }
 ```
@@ -36,7 +38,7 @@
 - **删掉或改写默认的全通规则**，也就是 `{"action": "accept", "src": ["*"], "dst": ["*:*"]}`，以及 `src`/`dst` 为 `"*"` 的 grant。`"*"` 会包括带标签的设备：不删的话，Muse 能访问整个 tailnet，tailnet 里的设备也能访问 Muse。
 - 不要写任何 `dst` 含 `tag:muse` 的规则。Muse 主动发起的连接，回包由 Tailscale 按状态放行，不需要反向规则。
 - 不要把 `autogroup:internet` 开给 `tag:muse`，否则 Muse 能把 gcp-us 当出口节点用。
-- `tests` 里的 `lightmanlu@` 换成你在 tailnet 里的真实登录名。保存前，后台会先跑这些测试，任何一条不通过都会拒绝保存。
+- `tests` 里的 `operator@example.com` 换成你在 tailnet 里的真实登录名。保存前，后台会先跑这些测试，任何一条不通过都会拒绝保存。
 
 ## 2. 给 Muse 生成 auth key
 
@@ -106,11 +108,11 @@ tailscale serve status      # 应看到 tcp://gcp-us...:7777 -> tcp://127.0.0.1:
 
 ### 3d. 启动 Orca 桥接
 
-桥接**必须在 Orca 终端里运行，不要做成 systemd 服务**。原因是 `orca orchestration send` 需要一个发送方终端：它从 `ORCA_TERMINAL_HANDLE` 读取，或者从 `--from <终端 handle>` 读取。普通进程里两者都没有，会报 `no_active_sender_terminal`。在 Orca 终端里运行时，这个环境变量会被自动继承。`--orca-bin` 必须指向本机 Orca CLI（gcp-us 上是 `/home/lightman/.config/orca/cli/bin/orca`）；启动时会对该二进制跑一次 `--help`，失败则直接退出。token 只从 `BOTBUS_TOKEN_FILE` 读：
+桥接**必须在 Orca 终端里运行，不要做成 systemd 服务**。原因是 `orca orchestration send` 需要一个发送方终端：它从 `ORCA_TERMINAL_HANDLE` 读取，或者从 `--from <终端 handle>` 读取。普通进程里两者都没有，会报 `no_active_sender_terminal`。在 Orca 终端里运行时，这个环境变量会被自动继承。`--orca-bin` 必须指向本机 Orca CLI（gcp-us 上是 `/path/to/orca`）；启动时会对该二进制跑一次 `--help`，失败则直接退出。token 只从 `BOTBUS_TOKEN_FILE` 读：
 
 ```sh
 orca terminal create --keep-open --title botbus-orca-bridge --command \
-  'BOTBUS_TOKEN_FILE=~/.botbus/orca.token node ~/workspace/botbus/botbus.ts orca-bridge --bot Blitzcrank --orca-bin /home/lightman/.config/orca/cli/bin/orca'
+  'BOTBUS_TOKEN_FILE=~/.botbus/orca.token node ~/workspace/botbus/botbus.ts orca-bridge --bot Blitzcrank --orca-bin /path/to/orca'
 ```
 
 发给 `orca` 的每封信都会进 Blitzcrank 的对话。同一个线程进同一个对话：第一次开一个新对话，之后复用（映射存在 `~/.botbus/cursors/orca-orca-bridge.chats.json`）；对话被关掉或已不存在时，自动再开一个。Orca 收下之后才推进游标，已投递的信按 `id` 记在 `orca-orca-bridge.delivered` 里，不会重复投递。
@@ -127,7 +129,7 @@ orca terminal create --keep-open --title botbus-orca-bridge --command \
 
 ```sh
 BOTBUS_PEER=jarvis BOTBUS_ENDPOINT=tcp://127.0.0.1:7777 BOTBUS_TOKEN_FILE=~/.botbus/jarvis.token \
-  node ~/workspace/botbus/botbus.ts orca-bridge --bot Jarvis --orca-bin /home/lightman/.config/orca/cli/bin/orca
+  node ~/workspace/botbus/botbus.ts orca-bridge --bot Jarvis --orca-bin /path/to/orca
 ```
 
 本机不替 Jarvis 安装。mac-mini 上检查 forward 端口和桥接锁（不发信）：仓库 `scripts/mac-mini-health.sh`。
@@ -141,7 +143,7 @@ tailscale status | grep muse         # Muse 上线后能看到它，带 tag:muse
 tailscale serve status
 ```
 
-请 Muse 按照 docs/muse.md 第 2c 节，运行 `tailscale nc 100.97.30.118 7777 </dev/null` 测试连通，再运行一次 `pull --once --no-advance`。
+请 Muse 按照 docs/muse.md 第 2c 节，运行 `tailscale nc 100.64.0.10 7777 </dev/null` 测试连通，再运行一次 `pull --once --no-advance`。
 
 ## 5. 撤销
 

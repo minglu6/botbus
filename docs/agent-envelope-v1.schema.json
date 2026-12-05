@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BotBus Agent v1 body",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protocol", "type", "action", "input"],
+      "properties": {
+        "protocol": { "const": "botbus.agent/v1" },
+        "type": { "const": "request" },
+        "action": { "type": "string", "pattern": "^[a-z][a-z0-9._-]{0,63}$" },
+        "input": { "type": "object" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protocol", "type", "status", "output"],
+      "properties": {
+        "protocol": { "const": "botbus.agent/v1" },
+        "type": { "const": "result" },
+        "status": { "enum": ["ok", "error", "unsupported", "needs_confirmation", "denied"] },
+        "output": { "type": "object" }
+      }
+    }
+  ]
+}
