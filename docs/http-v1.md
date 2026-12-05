@@ -20,7 +20,10 @@ Do not follow redirects with credentials. The gateway returns JSON and does not 
 | `GET /v1/members` | `200 {members:[{id,lastHeartbeatAt,state}]}` | Registered peers in this gateway's outbound allowlist, sorted by ID. |
 | `POST /v1/heartbeat` (no body) | `200 {lastHeartbeatAt}` | Report a heartbeat for the peer authenticated by this gateway. The server supplies the ISO 8601 UTC timestamp. |
 | `GET /v1/inbox` | `200 {letters,hasMore}` | Returns up to ten pending letters for the authenticated peer in sequence order. The bus sends only this page when it supports bounded snapshots. It does not advance the checkpoint. |
-| `POST /v1/ack` with `{receipt}` | `200 {cursor}` | Advances that peer's gateway checkpoint or confirms a valid ACK already applied. On a capable daemon this records a confirmation before advancing; the sender can query it but is not notified. |
+| `GET /v1/inbox?order=queue` | `200 {letters,hasMore}` | Up to ten unconfirmed letters in adjustable rank order, with per-letter receipts. |
+| `POST /v1/revoke` `{id}` | `200 {revoked:true}` | Original sender only, before the recipient's recorded ACK. |
+| `POST /v1/reorder` `{letters:[{id,rank}, ...]}` | `200 {reordered:true}` | Atomically assign ranks to the sender's unconfirmed letters for one recipient. |
+| `POST /v1/ack` with `{receipt}` | `200 {cursor}` or `{acknowledged:true}` | A sequence receipt advances the checkpoint; a queue receipt confirms only its letter without changing the checkpoint. |
 
 The sender is set by authentication; a client cannot supply it. `body` is nonempty text (not
 instructions to execute); `thread`, `key` and a non-null `replyTo` are 1–128 letters, digits,
@@ -53,21 +56,56 @@ reply for the final outcome. See the [worker-side reporter example](../examples/
 The gateway does not schedule reports for the worker.
 
 An inbox letter contains `id`, `ts` (ISO 8601), `from`, `to`, `thread`, `replyTo` (ID or null),
-`body`, `seq` (number) and `receipt` (opaque string). The ACK response cursor is a decimal string.
+`body`, `seq` (number) and `receipt` (opaque string). For legacy ACKs, the response cursor is a decimal string.
 Authenticate the peer, not a claimed sender in the payload. Keep tokens and opaque receipts out
 of logs. Keep gateway cursors on durable storage; the native CLI has its own checkpoint.
+
+## Pending queue
+
+A letter or reply can be revoked by its original sender until the bus records
+an explicit recipient ACK. Retrying a successful revocation is safe. ACK and
+revoke serialize at the daemon, so only one can win the race. A revoked
+letter keeps its ID and `seq` in the log but is not returned by later inbox
+reads. A stale receipt is rejected. Revocation cannot retract already returned
+copies or undo work. To edit, revoke and send with a **new** idempotency key;
+the old key does not resurrect the letter. Revoked history counts toward
+the thread limit.
+
+A reorder batch contains 1–100 distinct IDs for one recipient, all owned
+by the sender and unconfirmed/non-revoked. If one fails, no ranks change.
+`rank` is an integer from −1,000,000 to 1,000,000: lower goes first, zero restores
+the default, and ties use `seq`. Rank is applied **before paging**. IDs, sequence,
+body and reply references never change. Wrong ownership and unknown IDs both
+return `404`; terminal letters and mixed-recipient batches return `409`.
+Participant status adds `revoked:true` and optional non-default `queueRank`.
+
+For adjustable order use `GET /v1/inbox?order=queue`. It omits confirmed letters
+even when higher sequences were confirmed first. ACK individual letters and
+pull again while `hasMore` is true. These receipts authenticate the peer, letter
+ID and sequence and **never** advance the legacy checkpoint. The ordered view
+starts beyond the existing gateway checkpoint so migration does not replay
+mail handled by the legacy reader. Use one consumer mode per mailbox; legacy
+reads retain sequence order. A notifier that needs to reflect per-letter ACKs
+must use the same pending view.
+
+The native equivalents are `pending` (bounded snapshot respecting any existing
+local cursor), `confirm <seq>`, `revoke <id>` and `reorder <id=rank>...`.
+The old native `ack <seq>` still changes only the local cursor, so it does not
+prevent revocation. Use the upgraded daemon and gateway together. Once
+revocation or rank records have been written, **do not downgrade the daemon**
+to a version that ignores them.
 
 ## Recovery and compatibility
 
 - Persist a send key with the intended payload before making a send you may have to retry. On
   timeout or `503`, retry the same payload and key. Keys are scoped to sender and thread.
   A changed payload under the same key conflicts (`409`); a new letter needs a new key.
-- Process one inbox page in order. Deduplicate locally by letter ID, persist the effect (or
+- For the legacy sequence inbox, process one page in order. Deduplicate locally by letter ID, persist the effect (or
   complete an idempotent reply), then ACK. If processing fails, stop before ACKing any later
   letter. After finishing a page, fetch again when `hasMore` is true. A later poll may find new
   letters even if `hasMore` was false. More than one inbox reader per peer is not recommended.
 - ACK receipts are opaque, peer-bound, and valid only for the current credential generation.
-  An out-of-order ACK returns `409`; re-read the inbox and continue in order. After rotating the
+  An out-of-order legacy ACK returns `409`; re-read the inbox and continue in order. After rotating the
   native peer token, get fresh receipts. Delivery is at least once, not exactly once.
 - `401` means invalid gateway auth, `403` can mean an outbound recipient is not allowed (or ingress
   auth failed), `422` is bus rejection, and `503` is transient unavailability or backpressure.

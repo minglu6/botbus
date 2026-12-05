@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   acquirePidLock, advanceCursorFile, assertPrivateDir, assertSecretFile, BotBusClient,
-  parseProgressInput, readCursorFile, resolvePeerConfig, type Letter, type PeerConfig, type SendInput,
+  parsePendingRanks, parseProgressInput, readCursorFile, resolvePeerConfig, type Letter, type PeerConfig, type SendInput,
 } from "./botbus.ts";
 
 const SEND_FIELDS = new Set(["to", "thread", "body", "key", "replyTo"]);
@@ -98,6 +98,29 @@ function readReceipt(secret: string, peer: string, receipt: unknown): { before: 
   return { before, seq };
 }
 
+function queueReceipt(secret: string, peer: string, seq: string, id: string): string {
+  const signature = createHmac("sha256", secret)
+    .update(JSON.stringify(["botbus-http-queue-ack-v1", peer, seq, id])).digest("base64url");
+  // The ID is base64url encoded because valid IDs can include dots.
+  return "q." + seq + "." + Buffer.from(id).toString("base64url") + "." + signature;
+}
+
+function readQueueReceipt(secret: string, peer: string, receipt: string): { seq: string; id: string } {
+  if (receipt.length > 240) throw new RequestError(400, "Invalid queue receipt");
+  const [, seq, encoded, signature, extra] = receipt.split(".");
+  if (extra !== undefined || !seq || !CURSOR.test(seq) ||
+      !Number.isSafeInteger(Number(seq)) || Number(seq) < 1 ||
+      !encoded || !/^[A-Za-z0-9_-]+$/.test(encoded) || !signature || !/^[A-Za-z0-9_-]{43}$/.test(signature)) {
+    throw new RequestError(400, "Invalid queue receipt");
+  }
+  const id = Buffer.from(encoded, "base64url").toString("utf8");
+  if (!SAFE_ID.test(id) || Buffer.from(id).toString("base64url") !== encoded ||
+      !timingSafeEqual(Buffer.from(receipt), Buffer.from(queueReceipt(secret, peer, seq, id)))) {
+    throw new RequestError(400, "Invalid queue receipt");
+  }
+  return { seq, id };
+}
+
 export async function startHttpGateway(config: PeerConfig, httpToken: string,
   allowedRecipients: readonly string[], port = 8787) {
   if (!SAFE_ID.test(config.peer) || !TOKEN.test(httpToken) || !TOKEN.test(config.token) || httpToken === config.token) {
@@ -118,18 +141,24 @@ export async function startHttpGateway(config: PeerConfig, httpToken: string,
       after, onLetter, replayLimit });
   }
 
-  async function inbox() {
+  async function inbox(ordered = false) {
     const after = readCursorFile(cursor);
     const letters: Letter[] = [];
-    const bus = await connect(after, (letter) => {
-      if (letters.length < PAGE_SIZE) letters.push(letter);
-    }, PAGE_SIZE);
+    const bus = ordered
+      ? await BotBusClient.connect(config.peer, config.endpoint, {
+          token: config.token, timeoutMs: BUS_TIMEOUT, after, replayLimit: PAGE_SIZE, pending: true,
+        })
+      : await connect(after, (letter) => {
+          if (letters.length < PAGE_SIZE) letters.push(letter);
+        }, PAGE_SIZE);
     try {
+      if (ordered) bus.onLetter(letter => letters.push(letter))();
       // Only replayed letters form a page. Never checkpoint live arrivals after the snapshot.
       let preceding = after;
       const page = letters.slice(0, bus.replayed).map((letter) => {
         const seq = String(letter.seq);
-        const receipt = signedReceipt(config.token, config.peer, preceding, seq);
+        const receipt = ordered ? queueReceipt(config.token, config.peer, seq, letter.id)
+          : signedReceipt(config.token, config.peer, preceding, seq);
         preceding = seq;
         return {
           id: letter.id, ts: letter.ts, from: letter.from, to: letter.to, thread: letter.thread,
@@ -153,6 +182,7 @@ export async function startHttpGateway(config: PeerConfig, httpToken: string,
     inFlight++;
     try {
       if (req.method === "GET" && req.url === "/v1/inbox") return reply(res, 200, await inbox());
+      if (req.method === "GET" && req.url === "/v1/inbox?order=queue") return reply(res, 200, await inbox(true));
       if (req.method === "POST" && req.url === "/v1/heartbeat") {
         req.resume();
         if (req.headers["transfer-encoding"] || (req.headers["content-length"] ?? "0") !== "0") {
@@ -190,15 +220,50 @@ export async function startHttpGateway(config: PeerConfig, httpToken: string,
           return progress ? reply(res, 200, { progress }) : reply(res, 404, { error: "Not found" });
         } finally { bus.close(); }
       }
+      if (req.method === "POST" && (req.url === "/v1/revoke" || req.url === "/v1/reorder")) {
+        const body = await jsonBody(req);
+        const id = body.id;
+        const ranks = req.url === "/v1/reorder" ? parsePendingRanks(body.letters) : null;
+        const payload = Object.keys(body).length !== 1 ? null :
+          req.url === "/v1/revoke" ? typeof id === "string" && SAFE_ID.test(id) ? { id } : null :
+          ranks ? { letters: ranks } : null;
+        if (!payload) throw new RequestError(400, "Expected one letter ID or a valid batch of pending ranks");
+        const bus = await connect();
+        try {
+          const result = await bus.controlPending(payload, BUS_TIMEOUT);
+          if (result === "not_found") throw new RequestError(404, "Not found");
+          if (result !== "ok") throw new RequestError(409, result === "mixed_recipients"
+            ? "A batch must address one recipient" : "Letter is no longer pending");
+          return reply(res, 200, req.url === "/v1/revoke" ? { revoked: true } : { reordered: true });
+        } finally { bus.close(); }
+      }
       if (req.method === "POST" && req.url === "/v1/ack") {
         const v = await jsonBody(req);
         if (Object.keys(v).length !== 1) throw new RequestError(400, "Expected only a receipt");
+        if (typeof v.receipt === "string" && v.receipt.startsWith("q.")) {
+          const { seq, id } = readQueueReceipt(config.token, config.peer, v.receipt);
+          const bus = await connect();
+          try {
+            if (!await bus.confirm(seq, BUS_TIMEOUT, { id })) {
+              throw new RequestError(409, "Letter no longer available; refresh the inbox");
+            }
+            // Per-letter receipts must never advance the legacy sequence cursor.
+            return reply(res, 200, { acknowledged: true });
+          } finally { bus.close(); }
+        }
         const { before, seq } = readReceipt(config.token, config.peer, v.receipt);
         const current = readCursorFile(cursor) ?? "0";
-        if (Number(current) >= Number(seq)) return reply(res, 200, { cursor: current });
-        if (current !== before) throw new RequestError(409, "Acknowledge earlier letters first");
+        const applied = Number(current) >= Number(seq);
+        if (!applied && current !== before) throw new RequestError(409, "Acknowledge earlier letters first");
         const bus = await connect();
         try {
+          if (applied) {
+            // Do not manufacture a durable ACK for an already-applied legacy cursor.
+            if (bus.supportsPendingControl && !await bus.confirm(seq, BUS_TIMEOUT, { checkOnly: true })) {
+              throw new RequestError(409, "Letter no longer available; refresh the inbox");
+            }
+            return reply(res, 200, { cursor: current });
+          }
           // Record the receipt first. If the HTTP checkpoint write fails, retrying is safe.
           // Older daemons keep the previous local-only ACK behavior.
           if (bus.supportsConfirm && !await bus.confirm(seq, BUS_TIMEOUT)) {

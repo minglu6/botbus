@@ -197,7 +197,28 @@ function parseMessageProgress(value: unknown): MessageProgress | null {
   return input && { ...input, updatedAt: value.updatedAt };
 }
 
+export interface PendingRank { id: string; rank: number }
+export type PendingResult = "ok" | "not_found" | "not_pending" | "mixed_recipients";
+
+export function parsePendingRanks(value: unknown): PendingRank[] | null {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 100) return null;
+  const ids = new Set<string>();
+  const result: PendingRank[] = [];
+  for (const item of value) {
+    if (!isRecord(item) || Object.keys(item).length !== 2 || typeof item.id !== "string" ||
+        !SAFE_ID_RE.test(item.id) || ids.has(item.id) || typeof item.rank !== "number" ||
+        !Number.isSafeInteger(item.rank) || Math.abs(item.rank) > 1_000_000) return null;
+    ids.add(item.id);
+    result.push({ id: item.id, rank: item.rank });
+  }
+  return result;
+}
+
 export interface MessageStatus {
+  /** True only for an explicit sender revocation or a legacy withdrawal. */
+  revoked?: true;
+  /** Absent means normal sequence ordering. */
+  queueRank?: number;
   id: string;
   stored: true;
   acknowledged: true | null;
@@ -215,6 +236,7 @@ export class MailStore {
   private readonly ordered: Letter[] = [];
   /** Letters that botbus v1 withdrew at their sender's request: kept in the log, never delivered. */
   private readonly withdrawn = new Set<string>();
+  private readonly ranks = new Map<string, number>();
   private writeFailure?: Error;
   private readonly receiptPath: string;
   private readonly confirmed = new Set<string>();
@@ -283,12 +305,35 @@ export class MailStore {
       try {
         const entry: unknown = JSON.parse(line);
         if (!Array.isArray(entry) || typeof entry[0] !== "string") continue;
+        if (entry[0] === "pending-order" && entry.length === 2 && Array.isArray(entry[1])) {
+          const resolved: { letter: Letter; rank: number }[] = [];
+          for (const item of entry[1]) {
+            if (!Array.isArray(item) || item.length !== 4 || typeof item[0] !== "string") break;
+            const target = this.byId.get(item[0]);
+            if (!target || item[1] !== target.seq || item[2] !== target.ts ||
+                !parsePendingRanks([{ id: target.id, rank: item[3] }])) break;
+            resolved.push({ letter: target, rank: item[3] });
+          }
+          if (resolved.length === entry[1].length &&
+              parsePendingRanks(resolved.map(({ letter, rank }) => ({ id: letter.id, rank }))) &&
+              resolved.every(({ letter }) => !this.withdrawn.has(letter.id) && !this.confirmed.has(letter.id))) {
+            for (const { letter, rank } of resolved) this.setRank(letter.id, rank);
+          }
+          continue;
+        }
         const letter = this.byId.get(entry[0]);
         if (!letter || entry[1] !== letter.seq || entry[2] !== letter.ts) continue;
-        if (entry.length === 3) this.confirmed.add(letter.id);
-        else if (entry.length === 4) {
-          const progress = parseMessageProgress(entry[3]);
-          if (progress) this.progress.set(letter.id, progress);
+        if (entry.length === 3) {
+          if (!this.withdrawn.has(letter.id)) this.confirmed.add(letter.id);
+          this.ranks.delete(letter.id);
+        } else if (entry.length === 4) {
+          if (isRecord(entry[3]) && entry[3].revoked === true && !this.confirmed.has(letter.id)) {
+            this.withdrawn.add(letter.id);
+            this.ranks.delete(letter.id);
+          } else {
+            const progress = parseMessageProgress(entry[3]);
+            if (progress) this.progress.set(letter.id, progress);
+          }
         }
       } catch { /* ignore an incomplete record */ }
     }
@@ -321,9 +366,13 @@ export class MailStore {
     target.add(thread);
   }
 
-  private appendStatus(letter: Letter, progress?: MessageProgress): void {
+  private appendStatus(letter: Letter, change?: MessageProgress | { revoked: true }): void {
+    this.appendStatusRecord([letter.id, letter.seq, letter.ts, ...(change ? [change] : [])]);
+  }
+
+  private appendStatusRecord(record: unknown): void {
     if (this.receiptFailure) throw this.receiptFailure;
-    const entry = JSON.stringify([letter.id, letter.seq, letter.ts, ...(progress ? [progress] : [])]);
+    const entry = JSON.stringify(record);
     try {
       // A leading newline separates a new append from a torn one after restart.
       appendFileSync(this.receiptPath, "\n" + entry + "\n", { mode: 0o600, flush: true });
@@ -333,14 +382,52 @@ export class MailStore {
     }
   }
 
-  public confirm(peer: string, seq: string): boolean {
+  public confirm(peer: string, seq: string, id?: string, checkOnly = false): boolean {
     const letter = this.ordered[cursorNumber(seq) - 1];
-    if (!letter || letter.to !== peer || peer === "*" || this.withdrawn.has(letter.id)) return false;
-    if (!this.confirmed.has(letter.id)) {
+    if (!letter || letter.to !== peer || peer === "*" || this.withdrawn.has(letter.id) ||
+        (id !== undefined && letter.id !== id)) return false;
+    if (!checkOnly && !this.confirmed.has(letter.id)) {
       this.appendStatus(letter);
       this.confirmed.add(letter.id);
+      this.ranks.delete(letter.id);
     }
     return true;
+  }
+
+  public revoke(peer: string, id: string): PendingResult {
+    const letter = this.byId.get(id);
+    if (peer === "*" || !letter || letter.from !== peer) return "not_found";
+    if (this.withdrawn.has(id)) return "ok";
+    if (this.confirmed.has(id) || this.archivedThreads.has(letter.thread)) return "not_pending";
+    this.appendStatus(letter, { revoked: true });
+    this.withdrawn.add(id);
+    this.ranks.delete(id);
+    return "ok";
+  }
+
+  private setRank(id: string, rank: number): void {
+    if (rank === 0) this.ranks.delete(id);
+    else this.ranks.set(id, rank);
+  }
+
+  public reorder(peer: string, changes: PendingRank[]): PendingResult {
+    const letters = changes.map(({ id }) => this.byId.get(id));
+    if (peer === "*" || letters.some(letter => letter?.from !== peer)) return "not_found";
+    const owned = letters as Letter[];
+    if (owned.some(l => this.confirmed.has(l.id) || this.withdrawn.has(l.id) ||
+        this.archivedThreads.has(l.thread))) return "not_pending";
+    if (owned.some(l => l.to !== owned[0].to)) return "mixed_recipients";
+    if (changes.every(({ id, rank }) => (this.ranks.get(id) ?? 0) === rank)) return "ok";
+    this.appendStatusRecord(["pending-order", owned.map((l, i) => [l.id, l.seq, l.ts, changes[i].rank])]);
+    for (const { id, rank } of changes) this.setRank(id, rank);
+    return "ok";
+  }
+
+  public pendingPage(cursor: string | null, peer: string, limit: number): { inbox: Letter[]; hasMore: boolean } {
+    if (peer === "*") throw new Error("The observer has no pending queue");
+    const inbox = this.inboxPage(cursor, peer).inbox.filter(l => !this.confirmed.has(l.id));
+    inbox.sort((a, b) => (this.ranks.get(a.id) ?? 0) - (this.ranks.get(b.id) ?? 0) || a.seq - b.seq);
+    return { inbox: inbox.slice(0, limit), hasMore: inbox.length > limit };
   }
 
   public reportProgress(peer: string, id: string, input: ProgressInput): MessageProgress | null {
@@ -359,7 +446,10 @@ export class MailStore {
     const replied = this.readThread(letter.thread).some(reply =>
       reply.replyTo === id && reply.from === letter.to && reply.to === letter.from && !this.withdrawn.has(reply.id));
     const progress = this.progress.get(id);
+    const revoked = this.withdrawn.has(id);
+    const queueRank = !revoked && !this.confirmed.has(id) ? this.ranks.get(id) : undefined;
     return { id, stored: true, acknowledged: this.confirmed.has(id) ? true : null, replied,
+      ...(revoked ? { revoked: true as const } : {}), ...(queueRank !== undefined ? { queueRank } : {}),
       ...(progress ? { progress: { ...progress } } : {}) };
   }
 
@@ -404,7 +494,7 @@ export class MailStore {
 
   /**
    * Letters after `cursor` in commit order: those to `peer`, or all of them for the observer `*`.
-   * Archived threads and letters withdrawn under botbus v1 are left out.
+   * Archived threads and revoked or withdrawn letters are left out.
    */
   public after(cursor: string | null, peer: string): Letter[] {
     return this.inboxPage(cursor, peer).inbox;
@@ -895,9 +985,27 @@ export class BotBusKernel {
           ctx.write({ type: "progress", req: message!.req, progress: this.store.reportProgress(peer, message!.id, input) });
           return;
         }
+        if (message!.type === "revoke" || message!.type === "reorder") {
+          let result: PendingResult;
+          if (message!.type === "revoke") {
+            if (typeof message!.id !== "string" || !SAFE_ID_RE.test(message!.id)) throw new Error("Invalid letter ID");
+            result = this.store.revoke(peer, message!.id);
+          } else {
+            const changes = parsePendingRanks(message!.letters);
+            if (!changes) throw new Error("Invalid pending ranks");
+            result = this.store.reorder(peer, changes);
+          }
+          ctx.write({ type: "pending-result", req: message!.req, result });
+          return;
+        }
         if (message!.type === "confirm") {
-          if (typeof message!.seq !== "string") throw new Error("Invalid confirmation sequence");
-          ctx.write({ type: "confirmed", req: message!.req, acknowledged: this.store.confirm(peer, message!.seq) });
+          if (typeof message!.seq !== "string" || (message!.id !== undefined &&
+              (typeof message!.id !== "string" || !SAFE_ID_RE.test(message!.id))) ||
+              (message!.checkOnly !== undefined && typeof message!.checkOnly !== "boolean")) {
+            throw new Error("Invalid confirmation");
+          }
+          ctx.write({ type: "confirmed", req: message!.req,
+            acknowledged: this.store.confirm(peer, message!.seq, message!.id as string | undefined, message!.checkOnly === true) });
           return;
         }
         if (message!.type !== "send") throw new Error("Unknown request; send letters with type \"send\"");
@@ -985,12 +1093,18 @@ export class BotBusKernel {
         !Number.isInteger(limit) || limit < 1 || limit > MAX_SNAPSHOT_LETTERS)) {
       throw new Error("Invalid replayLimit; use 1-100 with an inbox cursor");
     }
+    const pending = message.pending === true;
+    if (("pending" in message && !pending) || (pending && (!snapshotOnly || id === "*"))) {
+      throw new Error("Pending order requires a non-observer bounded snapshot");
+    }
     const live = wantInbox && !snapshotOnly;
     const snapshot = await this.enqueue(() => {
       if (socket.destroyed) return undefined;
-      const page = wantInbox
-        ? this.store.inboxPage(after as string | null, id, snapshotOnly ? limit as number : undefined)
-        : { inbox: [], hasMore: false };
+      const page = pending
+        ? this.store.pendingPage(after as string | null, id, limit as number)
+        : wantInbox
+          ? this.store.inboxPage(after as string | null, id, snapshotOnly ? limit as number : undefined)
+          : { inbox: [], hasMore: false };
       if (live) this.addLiveListener(id, socket, true);
       this.recordLastHello(id, wantInbox ? (after as string | null) : null);
       return { ...page, latest: String(this.store.latest) };
@@ -998,7 +1112,7 @@ export class BotBusKernel {
     if (!snapshot || socket.destroyed) return;
     ctx.setPeer(id);
     for (const letter of snapshot.inbox) ctx.write({ type: "letter", letter });
-    ctx.write({ type: "ready", latest: snapshot.latest, replayed: snapshot.inbox.length, confirms: true,
+    ctx.write({ type: "ready", latest: snapshot.latest, replayed: snapshot.inbox.length, confirms: true, pendingControl: true,
       ...(snapshotOnly ? { hasMore: snapshot.hasMore } : {}) });
     if (live) await this.enqueue(() => this.releaseLiveBuffer(id, socket));
   }
@@ -1095,6 +1209,8 @@ export interface BusClientOptions {
   after?: string | null;
   /** With after, replay at most this many letters without subscribing to live delivery. */
   replayLimit?: number;
+  /** Read unconfirmed letters in the adjustable queue order; always a bounded snapshot. */
+  pending?: true;
   /** Subscribe before hello so a caller can consume replay without buffering it in this client. */
   onLetter?: (letter: Letter) => void;
   timeoutMs?: number;
@@ -1106,6 +1222,7 @@ export class BotBusClient {
   /** The bus's latest seq when this connection said hello. */
   public latest = "0";
   public supportsConfirm = false;
+  public supportsPendingControl = false;
   /** How many inbox letters the bus replayed before `ready`; they are first in `onLetter`. */
   public replayed = 0;
   public replayHasMore = false;
@@ -1145,6 +1262,9 @@ export class BotBusClient {
   public static async connect(peer: string, endpoint: string, options: BusClientOptions): Promise<BotBusClient> {
     const { token, timeoutMs = 5000 } = options;
     if (options.after !== undefined) cursorNumber(options.after);
+    if (options.pending && (options.after === undefined || options.replayLimit === undefined || options.onLetter)) {
+      throw new Error("Pending snapshots require a cursor and limit and must be consumed after negotiation");
+    }
     const socket = endpoint.startsWith("tcp://") ? createConnection(tcpAddress(endpoint)) : createConnection(endpoint);
     // Attach before dialing completes so no line can arrive before the parser is ready.
     const client = new BotBusClient(peer, socket);
@@ -1153,12 +1273,15 @@ export class BotBusClient {
       const hello: Record<string, unknown> = { type: "hello", peer, token };
       if (options.after !== undefined) hello.after = options.after;
       if (options.replayLimit !== undefined) hello.replayLimit = options.replayLimit;
+      if (options.pending) hello.pending = true;
       const ready = await client.request("hello", hello, timeoutMs);
       if (ready.type !== "ready") throw new Error(String(ready.error ?? "Bus refused the connection"));
       client.latest = String(ready.latest);
       client.replayed = Number(ready.replayed) || 0;
       client.replayHasMore = ready.hasMore === true;
       client.supportsConfirm = ready.confirms === true;
+      client.supportsPendingControl = ready.pendingControl === true;
+      if (options.pending && !client.supportsPendingControl) throw new Error("Bus does not support pending control");
       return client;
     } catch (error) {
       client.close();
@@ -1214,7 +1337,25 @@ export class BotBusClient {
     const { stored, acknowledged, replied } = response.status;
     const progress = parseMessageProgress(response.status.progress);
     if (response.status.progress !== undefined && !progress) throw new Error("Invalid progress response");
-    return { id, stored, acknowledged, replied, ...(progress ? { progress } : {}) };
+    const { revoked, queueRank } = response.status;
+    if ((revoked !== undefined && revoked !== true) || (queueRank !== undefined &&
+        (typeof queueRank !== "number" || !Number.isSafeInteger(queueRank) || Math.abs(queueRank) > 1_000_000))) {
+      throw new Error("Invalid pending status response");
+    }
+    return { id, stored, acknowledged, replied, ...(progress ? { progress } : {}),
+      ...(revoked ? { revoked: true as const } : {}), ...(queueRank !== undefined ? { queueRank } : {}) };
+  }
+
+  public async controlPending(input: { id: string } | { letters: PendingRank[] }, timeoutMs = 5_000): Promise<PendingResult> {
+    if (!this.supportsPendingControl) throw new Error("Bus does not support pending control");
+    const req = "r" + ++this.nextReq;
+    const response = await this.request(req, { type: "id" in input ? "revoke" : "reorder", req, ...input }, timeoutMs);
+    const { result } = response;
+    if (response.type !== "pending-result" || (result !== "ok" && result !== "not_found" &&
+        result !== "not_pending" && result !== "mixed_recipients")) {
+      throw new Error(String(response.error ?? "Bus refused pending control"));
+    }
+    return result;
   }
 
   public async reportProgress(id: string, input: ProgressInput, timeoutMs = 5_000): Promise<MessageProgress | null> {
@@ -1227,9 +1368,10 @@ export class BotBusClient {
     return progress;
   }
 
-  public async confirm(seq: string, timeoutMs = 5_000): Promise<boolean> {
+  public async confirm(seq: string, timeoutMs = 5_000, options?: { id?: string; checkOnly?: true }): Promise<boolean> {
+    if (options && !this.supportsPendingControl) throw new Error("Bus does not support pending control");
     const req = "r" + ++this.nextReq;
-    const response = await this.request(req, { type: "confirm", req, seq }, timeoutMs);
+    const response = await this.request(req, { type: "confirm", req, seq, ...options }, timeoutMs);
     if (response.type !== "confirmed" || typeof response.acknowledged !== "boolean") {
       throw new Error(String(response.error ?? "Bus refused the confirmation"));
     }
@@ -2164,6 +2306,46 @@ async function cliMessageStatus(args: string[], confirm: boolean): Promise<void>
   } finally { client.close(); }
 }
 
+async function cliPending(args: string[]): Promise<void> {
+  const { values, positionals } = parseCli(args, {
+    ...PEER_OPTIONS, "cursor-file": { type: "string" }, limit: { type: "string" },
+  }, true);
+  const limit = values.limit === undefined ? 10 : Number(values.limit);
+  if (positionals.length || !Number.isInteger(limit) || limit < 1 || limit > MAX_SNAPSHOT_LETTERS) {
+    throw new Error("pending takes an optional --limit from 1 to 100");
+  }
+  const config = resolvePeerConfig(values);
+  const after = readCursorFile(resolve(values["cursor-file"] ?? defaultCursorFile(config)));
+  const client = await BotBusClient.connect(config.peer, config.endpoint, {
+    token: config.token, after, pending: true, replayLimit: limit,
+  });
+  try {
+    const letters: Letter[] = [];
+    client.onLetter(letter => letters.push(letter))();
+    await writeStdout(JSON.stringify({ letters, hasMore: client.replayHasMore }) + "\n");
+  } finally { client.close(); }
+}
+
+async function cliControlPending(args: string[], revoke: boolean): Promise<void> {
+  const { values, positionals } = parseCli(args, PEER_OPTIONS, true);
+  const id = positionals[0];
+  const ranks = revoke ? null : parsePendingRanks(positionals.map(value => {
+    const match = /^([a-zA-Z0-9._-]{1,128})=(-?[0-9]+)$/.exec(value);
+    return match ? { id: match[1], rank: Number(match[2]) } : null;
+  }));
+  const input = revoke && positionals.length === 1 && SAFE_ID_RE.test(id) ? { id } :
+    ranks ? { letters: ranks } : null;
+  if (!input) throw new Error(revoke ? "revoke needs one letter ID" : "reorder needs ID=RANK pairs");
+  const { peer, endpoint, token } = resolvePeerConfig(values);
+  const client = await BotBusClient.connect(peer, endpoint, { token });
+  try {
+    const result = await client.controlPending(input);
+    if (result !== "ok") throw new Error(result === "not_found" ? "Letter not found" :
+      result === "mixed_recipients" ? "A batch must address one recipient" : "Letter is no longer pending");
+    await writeStdout(JSON.stringify(revoke ? { revoked: true } : { reordered: true }) + "\n");
+  } finally { client.close(); }
+}
+
 async function cliProgress(args: string[]): Promise<void> {
   const { values, positionals } = parseCli(args, {
     ...PEER_OPTIONS, note: { type: "string" }, percent: { type: "string" },
@@ -2308,6 +2490,9 @@ const USAGE = `Usage: node botbus.ts <command>
   members
   heartbeat                 # send one authenticated heartbeat for this peer
   status <letter-id>
+  pending [--limit N] [--cursor-file PATH] # opt-in order; confirm each seq independently
+  revoke <letter-id>                       # sender only, before recorded confirmation
+  reorder <id=rank> [<id=rank>...]          # atomic assignment; smaller rank first
   progress <letter-id> --note TEXT [--percent N]
   confirm <seq>             # record receipt on the bus; does not advance local CLI cursor
   orca-bridge --bot <name> [--orca-bin PATH] [--orca-from HANDLE] [--once]
@@ -2375,6 +2560,9 @@ async function main(): Promise<void> {
     case "members": return cliMembers(rest);
     case "heartbeat": return cliMembers(rest, true);
     case "status": return cliMessageStatus(rest, false);
+    case "pending": return cliPending(rest);
+    case "revoke": return cliControlPending(rest, true);
+    case "reorder": return cliControlPending(rest, false);
     case "progress": return cliProgress(rest);
     case "confirm": return cliMessageStatus(rest, true);
     case "orca-bridge": process.exitCode = await cliOrcaBridge(rest); return;

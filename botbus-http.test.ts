@@ -355,3 +355,66 @@ test("progress and heartbeat intervals are independent configurable worker param
     else process.env.BOTBUS_HEARTBEAT_INTERVAL_MS = previous.heartbeat;
   }
 });
+test("queue order is applied before pagination and higher ACKs cannot skip earlier mail", async (t) => {
+  const f = await fixture(t);
+  const muse = await f.launch("muse", token(), ["dot"]);
+  const dot = await f.launch("dot", token(), ["muse"]);
+  const other = await f.launch("other", token(), ["muse"]);
+  const letters = [];
+  for (let i = 0; i < 12; i++) {
+    letters.push(await f.post("muse", { to: "dot", thread: "ranked", body: "n" + i }));
+  }
+  const last = letters.at(-1)!;
+  assert.equal((await other.request("/v1/reorder", { letters: [{ id: last.id, rank: -20 }] })).status, 404);
+  assert.equal((await muse.request("/v1/reorder", { letters: [{ id: last.id, rank: -20 }] })).status, 200);
+  assert.equal((await muse.request("/v1/reorder", { letters: [{ id: last.id, rank: 1 }, { id: last.id, rank: 2 }] })).status, 400);
+  const queue = async () => (await dot.request("/v1/inbox?order=queue")).body;
+  const firstPage = await queue();
+  assert.equal(firstPage.hasMore, true);
+  assert.deepEqual(firstPage.letters.map((l: { id: string }) => l.id), [last.id, ...letters.slice(0, 9).map(l => l.id)]);
+  const receipt = firstPage.letters[0].receipt;
+  assert.equal((await other.request("/v1/ack", { receipt })).status, 400);
+  assert.equal((await dot.request("/v1/ack", { receipt: receipt + "a" })).status, 400);
+  assert.deepEqual((await dot.request("/v1/ack", { receipt })).body, { acknowledged: true });
+  assert.deepEqual((await dot.request("/v1/ack", { receipt })).body, { acknowledged: true });
+  assert.equal((await muse.request("/v1/revoke", { id: last.id })).status, 409);
+  assert.equal(readCursorFile(join(f.home, "dot-http.cursor")), null);
+  assert.deepEqual((await queue()).letters.map((l: { id: string }) => l.id), letters.slice(0, 10).map(l => l.id));
+  assert.deepEqual((await dot.request("/v1/inbox")).body.letters.map((l: { id: string }) => l.id),
+    letters.slice(0, 10).map(l => l.id)); // legacy order
+});
+
+test("revoke invalidates both receipts, even after the legacy cursor advances", async (t) => {
+  const f = await fixture(t);
+  const muse = await f.launch("muse", token(), ["dot"]);
+  const dot = await f.launch("dot", token(), ["muse"]);
+  const a = await f.post("muse", { to: "dot", thread: "withdraw", body: "old" });
+  const b = await f.post("muse", { to: "dot", thread: "withdraw", body: "replacement" });
+  const older = (await dot.request("/v1/inbox")).body.letters;
+  const queued = (await dot.request("/v1/inbox?order=queue")).body.letters;
+  assert.equal((await muse.request("/v1/revoke", { id: a.id })).status, 200);
+  assert.equal((await muse.request("/v1/revoke", { id: a.id })).status, 200);
+  assert.equal((await dot.request("/v1/ack", { receipt: queued[0].receipt })).status, 409);
+  assert.equal((await dot.request("/v1/ack", { receipt: older[0].receipt })).status, 409);
+  const remaining = (await dot.request("/v1/inbox")).body.letters;
+  assert.deepEqual(remaining.map((l: { id: string }) => l.id), [b.id]);
+  assert.equal((await dot.request("/v1/ack", { receipt: remaining[0].receipt })).status, 200);
+  assert.equal((await dot.request("/v1/ack", { receipt: older[0].receipt })).status, 409);
+  assert.deepEqual((await muse.request("/v1/status/" + a.id)).body,
+    { id: a.id, stored: true, acknowledged: null, replied: false, revoked: true });
+});
+
+test("an ACK and a revoke racing on the same letter have exactly one winner", async (t) => {
+  const f = await fixture(t);
+  const muse = await f.launch("muse", token(), ["dot"]);
+  const dot = await f.launch("dot", token(), ["muse"]);
+  const letter = await f.post("muse", { to: "dot", thread: "race", body: "race" });
+  const receipt = (await dot.request("/v1/inbox?order=queue")).body.letters[0].receipt;
+  const [ack, revoke] = await Promise.all([
+    dot.request("/v1/ack", { receipt }), muse.request("/v1/revoke", { id: letter.id }),
+  ]);
+  assert.deepEqual([ack.status, revoke.status].sort(), [200, 409]);
+  const status = (await muse.request("/v1/status/" + letter.id)).body;
+  assert.equal(status.acknowledged === true, ack.status === 200);
+  assert.equal(status.revoked === true, revoke.status === 200);
+});

@@ -26,6 +26,9 @@ export function createBotBusClient(origin, token, extraHeaders = {}) {
 
   return {
     inbox: () => request("/v1/inbox"),
+    pending: () => request("/v1/inbox?order=queue"),
+    revoke: (id) => request("/v1/revoke", { id }),
+    reorder: (letters) => request("/v1/reorder", { letters }),
     members: () => request("/v1/members"),
     heartbeat: () => request("/v1/heartbeat", undefined, "POST"),
     status: (id) => request("/v1/status/" + encodeURIComponent(id)),
