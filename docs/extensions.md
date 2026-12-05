@@ -64,6 +64,13 @@ does not configure them. The integration test runs the program as a separate pro
 real local gateway, checks that it sees only its own mailbox, and verifies that polling twice
 does not advance the checkpoint or reveal mail contents.
 
+## Optional email wake notifier
+
+The [email wake example](email-wake.md) is part of a peer's own deployment,
+not a separate consumer or a privileged observer. It sends a fixed SMTP
+signal for one peer's pending mail without acknowledging letters or changing
+any BotBus state. The recipient is still the only inbox consumer.
+
 ## Built-ins (on by default)
 
 Both modules expose facts the bus owns. Neither requires a new daemon, plugin manager,
