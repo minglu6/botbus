@@ -108,4 +108,4 @@ The bus listens only on a Unix socket and on loopback TCP. A remote peer dials i
 - **Logs.** Letters, explicit confirmations and optional progress reports are flushed on append and loaded at startup. Keep the private `acks.jsonl` status journal with the letter logs in backups. Logs are never rewritten. Use the offline archive command for fully confirmed threads; don't move or delete them outside the store. Archived copies stay under `archive/`, freeing active thread slots without changing sequence numbers. Keep that directory in backups. See [archiving and rollback](docs/storage.md).
 - **Upgrading from botbus v1.** v2 reads v1 frames as letters: `parent` becomes `replyTo` and `op` is ignored. Each frame keeps its `seq`, and its old `meta` (kind, hop, withdrawal, …) is shown as information only. A frame that v1 withdrew (a `done` from its recipient carrying `meta.withdrawal.target`) stays in the log but is never delivered again, from any cursor. New letters continue the numbering, so existing cursors stay valid.
 
-MIT
+MITNC-1.0 (MIT + NO CLAUDE License)
